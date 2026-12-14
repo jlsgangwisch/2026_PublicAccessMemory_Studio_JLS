@@ -105,13 +105,13 @@ class WebGPUOpticalSoundtrack {
       // Subsonic High-Pass Filter
       const highPass = this.audioCtx.createBiquadFilter();
       highPass.type = "highpass";
-      highPass.frequency.value = 45;
+      highPass.frequency.value = 30;
 
       // Dynamic Warm Low-Pass Filter
       this.lowPassFilter = this.audioCtx.createBiquadFilter();
       this.lowPassFilter.type = "lowpass";
-      this.lowPassFilter.frequency.value = 950;
-      this.lowPassFilter.Q.value = 2.2;
+      this.lowPassFilter.frequency.value = 1100;
+      this.lowPassFilter.Q.value = 3.8;
 
       // Ambient Stereo Echo / Delay Loop
       const delay = this.audioCtx.createDelay(2.0);
@@ -121,7 +121,7 @@ class WebGPUOpticalSoundtrack {
       feedback.gain.value = 0.42;
 
       const wetGain = this.audioCtx.createGain();
-      wetGain.gain.value = 0.38;
+      wetGain.gain.value = 0.62;
 
       // Master Output Gain
       const masterGain = this.audioCtx.createGain();
@@ -349,9 +349,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
   }
 
-  let clusterMask = smoothstep(0.04, 0.38, edgeEnergy);
-  // 0.0 when stationary, ramps rapidly to 1.0 wherever pixels move or switch
-  let motionMask = smoothstep(0.06, 0.45, motionEnergy);
+      let clusterMask = smoothstep(0.04, 0.38, edgeEnergy);
+
+  // Sensitive enough to catch real movement (0.05 -> 0.30) without triggering on tiny noise
+  let motionMask = smoothstep(0.05, 0.30, motionEnergy);
 
   var h: array<f32, 12>;
   for (var j = 0u; j < 12u; j = j + 1u) {
@@ -362,23 +363,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     h[j] = tanh(sum);
   }
 
-  // Amplify neural output dramatically when motion is detected
-  let gain = mix(0.85, 2.2, motionMask);
+  // Gentle gain (0.55) so moving objects get a subtle, painterly neural aura without blowing out
+  let gain = mix(0.0, 0.55, motionMask);
   var outDelta: array<f32, 3>;
   for (var k = 0u; k < 3u; k = k + 1u) {
     var sum = weights[264u + k];
     for (var j = 0u; j < 12u; j = j + 1u) {
       sum += h[j] * weights[228u + j * 3u + k];
     }
-    outDelta[k] = clamp(sum * gain, -0.85, 0.85);
+    outDelta[k] = clamp(sum * gain, -0.28, 0.28);
   }
 
-  // Combine spatial clusters with moving regions so motion ignites feedback immediately
-  let activeMask = clamp(clusterMask * 0.7 + motionMask * 0.85, 0.0, 1.0);
+  // Only apply neural delta where motion occurs
+  let activeMask = motionMask * mix(0.6, 1.0, clusterMask);
   let modulatedDelta = vec3<f32>(outDelta[0], outDelta[1], outDelta[2]) * activeMask;
 
-  // Snap base closer to live image where motion occurs so moving objects stay crisp instead of smearing
-  let liveSnap = mix(mix(0.18, 0.06, clusterMask), 0.30, motionMask);
+  // Keep stationary background locked to live video (1.0), while moving areas mix with feedback (0.45)
+  let liveSnap = mix(1.0, 0.45, motionMask);
   let anchorBase = mix(prevFeedback, currCenter, liveSnap);
 
   let targetColor = clamp(
@@ -387,11 +388,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     vec3<f32>(1.0)
   );
 
-  // Respond faster on moving areas (0.45) while gliding smoothly on static areas (0.18)
-  let blendRate = mix(0.18, 0.45, motionMask);
+  // Fade trails out gently (0.06) when motion stops so the effect is visible across frames,
+  // while reacting quickly (0.35) when new movement happens
+  let blendRate = mix(0.06, 0.35, motionMask);
   let smoothFeedback = mix(prevFeedback, targetColor, blendRate);
 
   return vec4<f32>(smoothFeedback, 1.0);
+
 }
 `;
 
@@ -694,25 +697,51 @@ class WebGPUNeuralPredictor {
     });
   }
 
-  step(commandEncoder, sceneTex, allowTrain = true) {
+  reset() {
+    const totalFloats = 267;
+    const initWeights = new Float32Array(totalFloats);
+    for (let i = 0; i < totalFloats; i++) {
+      const s = Math.sin(i * 12.9898 + 78.233) * 43758.5453;
+      const rand = s - Math.floor(s);
+      initWeights[i] = (rand - 0.5) * 0.65;
+    }
+
+    // 1. Restore initial pseudo-random weights and zero out momentum velocity
+    this.device.queue.writeBuffer(this.weightsBuffer, 0, initWeights);
+    this.device.queue.writeBuffer(this.velocityBuffer, 0, new Float32Array(totalFloats));
+
+    // 2. Reset frame counter and reseed temporal history textures on the next frame
+    this.frameCount = 0;
+    this.needsReseed = true;
+    this.showNeural = true;
+  }
+
+
+    step(commandEncoder, sceneTex, allowTrain = true) {
     const w = this.gridWidth;
     const h = this.gridHeight;
 
-    commandEncoder.copyTextureToTexture(
-      { texture: this.framePrev2Tex },
-      { texture: this.framePrev3Tex },
-      [w, h]
-    );
-    commandEncoder.copyTextureToTexture(
-      { texture: this.framePrev1Tex },
-      { texture: this.framePrev2Tex },
-      [w, h]
-    );
+    // Only advance framePrev2Tex when a new video frame was uploaded (!allowTrain)
+    // so motionEnergy compares the current video frame against the last actual video frame
+    if (!allowTrain) {
+      commandEncoder.copyTextureToTexture(
+        { texture: this.framePrev2Tex },
+        { texture: this.framePrev3Tex },
+        [w, h]
+      );
+      commandEncoder.copyTextureToTexture(
+        { texture: this.framePrev1Tex },
+        { texture: this.framePrev2Tex },
+        [w, h]
+      );
+    }
+
     commandEncoder.copyTextureToTexture(
       { texture: this.predOutTex },
       { texture: this.lastPredTex },
       [w, h]
     );
+
 
     const dsBindGroup = this.device.createBindGroup({
       layout: this.dsPipeline.getBindGroupLayout(0),
@@ -817,9 +846,9 @@ async function init() {
   });
 
   const soundtrack = new WebGPUOpticalSoundtrack(device, {
-    gain: 0.32,
-    workletUrl: "./scripts/optical-worklet.js",
-  });
+  gain: 0.32,
+  workletUrl: `./scripts/optical-worklet.js?v=${Date.now()}`,
+});
 
   const neuralPredictor = new WebGPUNeuralPredictor(device, {
     width: 160,
@@ -1359,6 +1388,7 @@ function switchStreams(forcedBase = null, forcedTop = null) {
       const key = e.key.toLowerCase();
       if (key === "n") {
         neuralPredictor.showNeural = true;
+        neuralPredictor.reset();
         console.log("Display mode: Neural Network");
         return;
       }
