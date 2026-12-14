@@ -1,0 +1,1432 @@
+
+const opticalComputeWGSL = /* wgsl */ `
+//compute shader
+//samples vertical line of pixels down center
+//converts each pixels brightness  into a normalized number between -1:1
+//should be copied into const in main script file
+
+//the three columns pulling from
+struct SampleCols {                                                     //? Why struct?
+  col0: f32,
+  col1: f32,
+  col2: f32,
+  pad: f32, // Uniform buffers require 16-byte alignment                //?
+};
+
+//a group is like a folder
+//binding is the index within the folder                                
+@group(0) @binding(0) var inputTex: texture_2d<f32>;                    //32-bit floating point, pixel channels read between 0-1     
+@group(0) @binding(1) var<storage, read_write> audioOut: array<f32>;    //32-bit audio array
+@group(0) @binding(2) var<uniform> cols: SampleCols;                    //3 sample columns
+
+@compute @workgroup_size(64)                                            //(64, 1, 1), 64 parallel threads
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let dims = textureDimensions(inputTex);                               //textureDimensions returns (width,height)
+  let y = id.x;
+
+  if (y >= dims.y) {
+    return;
+  }
+
+  // Convert normalized 0.0..1.0 positions into pixel X coordinates
+  let maxX = f32(dims.x - 1u);
+  let x0 = u32(clamp(cols.col0 * maxX, 0.0, maxX));
+  let x1 = u32(clamp(cols.col1 * maxX, 0.0, maxX));
+  let x2 = u32(clamp(cols.col2 * maxX, 0.0, maxX));
+
+  let c0 = textureLoad(inputTex, vec2<u32>(x0, y), 0).rgb;
+  let c1 = textureLoad(inputTex, vec2<u32>(x1, y), 0).rgb;
+  let c2 = textureLoad(inputTex, vec2<u32>(x2, y), 0).rgb;
+
+
+  // Average the RGB values of the three columns, then compute luminance
+  let avgColor = (c0 + c1 + c2) / 3.0;
+  let luminance = dot(avgColor, vec3<f32>(0.2126, 0.7152, 0.0722));
+  audioOut[y] = (luminance * 2.0) - 1.0;
+}
+`;
+
+class WebGPUOpticalSoundtrack {
+  constructor(device, options = {}) {
+    this.device = device;
+    this.gainValue = options.gain ?? 0.65;
+    this.workletUrl = options.workletUrl ?? "./scripts/optical-worklet.js";
+
+    this.audioCtx = null;
+    this.workletNode = null;
+    this.lowPassFilter = null;
+    this.isRunning = false;
+    this.isStarting = false;
+    this.isMapping = false;
+
+    this.pipeline = null;
+    this.storageBuffer = null;
+    this.readbackBuffer = null;
+    this.currentHeight = 0;
+    this.colData = new Float32Array([0.25, 0.5, 0.75, 0.0]);
+    this.colUniformBuffer = this.device.createBuffer({
+      size: this.colData.byteLength, // 16 bytes
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.randomizeColumns();
+
+  }
+
+  async start() {
+    if (!this.audioCtx) {
+      this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+
+    if (this.audioCtx.state !== "running") {
+      try {
+        await this.audioCtx.resume();
+      } catch (e) {
+        console.warn("AudioContext resume pending user gesture:", e);
+      }
+    }
+
+    if (this.isRunning || this.isStarting) return;
+    this.isStarting = true;
+
+    try {
+      this._initComputePipeline();
+      await this.audioCtx.audioWorklet.addModule(this.workletUrl);
+
+      this.workletNode = new AudioWorkletNode(
+        this.audioCtx,
+        "optical-soundtrack-processor"
+      );
+
+      // Subsonic High-Pass Filter
+      const highPass = this.audioCtx.createBiquadFilter();
+      highPass.type = "highpass";
+      highPass.frequency.value = 45;
+
+      // Dynamic Warm Low-Pass Filter
+      this.lowPassFilter = this.audioCtx.createBiquadFilter();
+      this.lowPassFilter.type = "lowpass";
+      this.lowPassFilter.frequency.value = 950;
+      this.lowPassFilter.Q.value = 2.2;
+
+      // Ambient Stereo Echo / Delay Loop
+      const delay = this.audioCtx.createDelay(2.0);
+      delay.delayTime.value = 0.375;
+
+      const feedback = this.audioCtx.createGain();
+      feedback.gain.value = 0.42;
+
+      const wetGain = this.audioCtx.createGain();
+      wetGain.gain.value = 0.38;
+
+      // Master Output Gain
+      const masterGain = this.audioCtx.createGain();
+      masterGain.gain.value = this.gainValue;
+
+      this.workletNode.connect(highPass);
+      highPass.connect(this.lowPassFilter);
+
+      // Dry path
+      this.lowPassFilter.connect(masterGain);
+
+      // Wet echo path
+      this.lowPassFilter.connect(delay);
+      delay.connect(feedback);
+      feedback.connect(delay);
+      delay.connect(wetGain);
+      wetGain.connect(masterGain);
+
+      masterGain.connect(this.audioCtx.destination);
+      this.isRunning = true;
+      console.log("Musical Optical Soundtrack active! AudioContext state:", this.audioCtx.state);
+    } catch (err) {
+      console.error("Failed to start AudioContext / AudioWorklet:", err);
+    } finally {
+      this.isStarting = false;
+    }
+  }
+
+  _initComputePipeline() {
+    const shaderModule = this.device.createShaderModule({
+      code: opticalComputeWGSL,
+    });
+
+    this.pipeline = this.device.createComputePipeline({
+      layout: "auto",
+      compute: {
+        module: shaderModule,
+        entryPoint: "main",
+      },
+    });
+  }
+
+  _ensureBuffers(height) {
+    if (this.currentHeight === height && this.storageBuffer) return;
+
+    if (this.storageBuffer) this.storageBuffer.destroy();
+    if (this.readbackBuffer) this.readbackBuffer.destroy();
+
+    this.currentHeight = height;
+    const byteSize = height * Float32Array.BYTES_PER_ELEMENT;
+
+    this.storageBuffer = this.device.createBuffer({
+      size: byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+
+    this.readbackBuffer = this.device.createBuffer({
+      size: byteSize,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  randomizeColumns() {
+    // Pick 3 random positions away from the extreme outer edges (0.05 to 0.95)
+    this.colData[0] = 0.05 + Math.random() * 0.9;
+    this.colData[1] = 0.05 + Math.random() * 0.9;
+    this.colData[2] = 0.05 + Math.random() * 0.9;
+    this.device.queue.writeBuffer(this.colUniformBuffer, 0, this.colData);
+  }
+
+
+  encodeSample(commandEncoder, texture) {
+    if (!this.isRunning || this.isMapping) return;
+
+    const height = texture.height;
+    this._ensureBuffers(height);
+
+    const bindGroup = this.device.createBindGroup({
+      layout: this.pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: texture.createView() },
+        { binding: 1, resource: { buffer: this.storageBuffer } },
+        { binding: 2, resource: { buffer: this.colUniformBuffer } },
+      ],
+    });
+
+    const pass = commandEncoder.beginComputePass();
+    pass.setPipeline(this.pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(height / 64));
+    pass.end();
+
+    commandEncoder.copyBufferToBuffer(
+      this.storageBuffer,
+      0,
+      this.readbackBuffer,
+      0,
+      height * Float32Array.BYTES_PER_ELEMENT
+    );
+  }
+
+  async readSamples() {
+    if (!this.isRunning || this.isMapping || !this.readbackBuffer) return;
+
+    this.isMapping = true;
+    try {
+      await this.readbackBuffer.mapAsync(GPUMapMode.READ);
+      const mappedRange = this.readbackBuffer.getMappedRange();
+      const audioBuffer = new Float32Array(mappedRange.slice(0));
+      this.readbackBuffer.unmap();
+
+      if (this.lowPassFilter && this.audioCtx && audioBuffer.length > 0) {
+        let sumAbs = 0;
+        const step = Math.max(1, Math.floor(audioBuffer.length / 64));
+        let count = 0;
+        for (let i = 0; i < audioBuffer.length; i += step) {
+          sumAbs += (audioBuffer[i] + 1.0) * 0.5;
+          count++;
+        }
+        const avgBrightness = count > 0 ? sumAbs / count : 0.3;
+        const targetCutoff = 380 + Math.pow(avgBrightness, 1.2) * 2200;
+        this.lowPassFilter.frequency.setTargetAtTime(
+          targetCutoff,
+          this.audioCtx.currentTime,
+          0.12
+        );
+      }
+
+      if (this.workletNode) {
+        this.workletNode.port.postMessage(audioBuffer, [audioBuffer.buffer]);
+      }
+    } finally {
+      this.isMapping = false;
+    }
+  }
+}
+
+// ============================================================================
+// 2. Shared-Weight Spatio-Temporal ConvNet (Zero Texture-Format Hazards)
+// ============================================================================
+
+/**
+ * Uses a Fragment Render Pass (not a storage texture) to write `predOutTex`,
+ * ensuring 100% compatibility across Firefox, Chrome, and Safari WebGPU.
+ * Total network size: 267 shared float weights (~1.06 KB).
+ */
+const convInferFragmentWGSL = /* wgsl */`
+@group(0) @binding(0) var<storage, read> weights: array<f32>;
+@group(0) @binding(1) var prev1Tex: texture_2d<f32>;
+@group(0) @binding(2) var lastPredTex: texture_2d<f32>;
+@group(0) @binding(3) var prev2Tex: texture_2d<f32>;
+
+struct VertexOutput {
+  @builtin(position) position: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
+  var pos = array<vec2<f32>, 4>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>( 1.0, -1.0),
+    vec2<f32>(-1.0,  1.0),
+    vec2<f32>( 1.0,  1.0)
+  );
+  var out: VertexOutput;
+  let p = pos[vertexIndex];
+  out.position = vec4<f32>(p, 0.0, 1.0);
+  out.uv = vec2<f32>(p.x * 0.5 + 0.5, 1.0 - (p.y * 0.5 + 0.5));
+  return out;
+}
+
+fn loadClamped(tex: texture_2d<f32>, coord: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
+  let c = clamp(coord, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+  return textureLoad(tex, vec2<u32>(c), 0).rgb;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+  let dims = vec2<i32>(textureDimensions(prev1Tex));
+  let pos = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+
+  let centerSample = textureLoad(prev1Tex, vec2<u32>(pos), 0);
+  if (centerSample.a < 0.5) {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  }
+  let currCenter = centerSample.rgb;
+  let prevLiveCenter = textureLoad(prev2Tex, vec2<u32>(pos), 0).rgb;
+  let prevFeedback = textureLoad(lastPredTex, vec2<u32>(pos), 0).rgb;
+
+  var x: array<f32, 18>;
+  var idx = 0u;
+  var edgeEnergy = 0.0;
+  var motionEnergy = length(currCenter - prevLiveCenter) * 3.0;
+
+  for (var dy = -1; dy <= 1; dy = dy + 1) {
+    for (var dx = -1; dx <= 1; dx = dx + 1) {
+      let samplePos = pos + vec2<i32>(dx, dy);
+      let cLive = loadClamped(prev1Tex, samplePos, dims);
+      let cPrevLive = loadClamped(prev2Tex, samplePos, dims);
+      let cFb = loadClamped(lastPredTex, samplePos, dims);
+
+      let localContrast = cLive - currCenter;
+      let temporalDiff = cLive - cPrevLive;
+      let fbContrast = cFb - prevFeedback;
+
+      edgeEnergy += length(localContrast) + length(fbContrast) * 0.4;
+      motionEnergy += length(temporalDiff);
+
+      let chan = idx % 3u;
+      var diffVal = localContrast.r + temporalDiff.r * 1.8;
+      var fbVal = fbContrast.r;
+      if (chan == 1u) {
+        diffVal = localContrast.g + temporalDiff.g * 1.8;
+        fbVal = fbContrast.g;
+      }
+      if (chan == 2u) {
+        diffVal = localContrast.b + temporalDiff.b * 1.8;
+        fbVal = fbContrast.b;
+      }
+
+      x[idx] = diffVal * 4.5;
+      x[idx + 9u] = fbVal * 4.5;
+      idx = idx + 1u;
+    }
+  }
+
+  let clusterMask = smoothstep(0.04, 0.38, edgeEnergy);
+  // 0.0 when stationary, ramps rapidly to 1.0 wherever pixels move or switch
+  let motionMask = smoothstep(0.06, 0.45, motionEnergy);
+
+  var h: array<f32, 12>;
+  for (var j = 0u; j < 12u; j = j + 1u) {
+    var sum = weights[216u + j];
+    for (var i = 0u; i < 18u; i = i + 1u) {
+      sum += x[i] * weights[i * 12u + j];
+    }
+    h[j] = tanh(sum);
+  }
+
+  // Amplify neural output dramatically when motion is detected
+  let gain = mix(0.85, 2.2, motionMask);
+  var outDelta: array<f32, 3>;
+  for (var k = 0u; k < 3u; k = k + 1u) {
+    var sum = weights[264u + k];
+    for (var j = 0u; j < 12u; j = j + 1u) {
+      sum += h[j] * weights[228u + j * 3u + k];
+    }
+    outDelta[k] = clamp(sum * gain, -0.85, 0.85);
+  }
+
+  // Combine spatial clusters with moving regions so motion ignites feedback immediately
+  let activeMask = clamp(clusterMask * 0.7 + motionMask * 0.85, 0.0, 1.0);
+  let modulatedDelta = vec3<f32>(outDelta[0], outDelta[1], outDelta[2]) * activeMask;
+
+  // Snap base closer to live image where motion occurs so moving objects stay crisp instead of smearing
+  let liveSnap = mix(mix(0.18, 0.06, clusterMask), 0.30, motionMask);
+  let anchorBase = mix(prevFeedback, currCenter, liveSnap);
+
+  let targetColor = clamp(
+    anchorBase + modulatedDelta,
+    vec3<f32>(0.0),
+    vec3<f32>(1.0)
+  );
+
+  // Respond faster on moving areas (0.45) while gliding smoothly on static areas (0.18)
+  let blendRate = mix(0.18, 0.45, motionMask);
+  let smoothFeedback = mix(prevFeedback, targetColor, blendRate);
+
+  return vec4<f32>(smoothFeedback, 1.0);
+}
+`;
+
+
+const convTrainComputeWGSL = /* wgsl */`
+struct TrainParams {
+  learningRate: f32,
+  pad1: f32,
+  pad2: f32,
+  pad3: f32,
+};
+
+@group(0) @binding(0) var<storage, read_write> weights: array<f32>;
+@group(0) @binding(1) var prev1Tex: texture_2d<f32>;
+@group(0) @binding(2) var prev2Tex: texture_2d<f32>;
+@group(0) @binding(3) var lastPredTex: texture_2d<f32>;
+@group(0) @binding(4) var<uniform> params: TrainParams;
+@group(0) @binding(5) var<storage, read_write> velocity: array<f32>;
+
+fn loadClamped(tex: texture_2d<f32>, coord: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
+  let c = clamp(coord, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
+  return textureLoad(tex, vec2<u32>(c), 0).rgb;
+}
+
+@compute @workgroup_size(1)
+fn main() {
+  let dims = vec2<i32>(textureDimensions(prev1Tex));
+  var gradAccum: array<f32, 267>;
+  for (var i = 0u; i < 267u; i = i + 1u) {
+    gradAccum[i] = 0.0;
+  }
+
+  let gridX = 16;
+  let gridY = 9;
+  var sampleCount = 0.0;
+
+  for (var gy = 0; gy < gridY; gy = gy + 1) {
+    let sy = ((gy * 2 + 1) * dims.y) / (gridY * 2);
+    for (var gx = 0; gx < gridX; gx = gx + 1) {
+      let sx = ((gx * 2 + 1) * dims.x) / (gridX * 2);
+      let pos = vec2<i32>(sx, sy);
+
+      let centerSample = textureLoad(prev1Tex, vec2<u32>(pos), 0);
+      if (centerSample.a < 0.5) {
+        continue;
+      }
+
+      let currCenter = centerSample.rgb;
+      let prevLiveCenter = loadClamped(prev2Tex, pos, dims);
+      let lastPred = loadClamped(lastPredTex, pos, dims);
+
+      // Extract matching center-referenced 3x3 spatial contrast features
+      var x: array<f32, 18>;
+      var idx = 0u;
+      var edgeEnergy = 0.0;
+
+      for (var dy = -1; dy <= 1; dy = dy + 1) {
+        for (var dx = -1; dx <= 1; dx = dx + 1) {
+          let samplePos = pos + vec2<i32>(dx, dy);
+          let cLive = loadClamped(prev2Tex, samplePos, dims);
+          let cFb = loadClamped(lastPredTex, samplePos, dims);
+
+          let localContrast = cLive - prevLiveCenter;
+          let fbContrast = cFb - lastPred;
+          edgeEnergy += length(localContrast) + length(fbContrast) * 0.5;
+
+          let chan = idx % 3u;
+          var diffVal = localContrast.r;
+          var fbVal = fbContrast.r;
+          if (chan == 1u) {
+            diffVal = localContrast.g;
+            fbVal = fbContrast.g;
+          }
+          if (chan == 2u) {
+            diffVal = localContrast.b;
+            fbVal = fbContrast.b;
+          }
+
+          x[idx] = diffVal * 5.5;
+          x[idx + 9u] = fbVal * 7.5;
+          idx = idx + 1u;
+        }
+      }
+
+      // Train primarily on textured clusters & contours rather than flat backgrounds
+      let clusterWeight = smoothstep(0.12, 0.65, edgeEnergy);
+      if (clusterWeight < 0.05) {
+        continue;
+      }
+
+       var h: array<f32, 12>;
+  for (var j = 0u; j < 12u; j = j + 1u) {
+    var sum = weights[216u + j];
+    for (var i = 0u; i < 18u; i = i + 1u) {
+      sum += x[i] * weights[i * 12u + j];
+    }
+    // Multiplying sum by 1.65 pushes hidden neurons into richer non-linear patterns
+    h[j] = tanh(sum * 1.65);
+  }
+
+    let gain = 1.65;
+  var outDelta: array<f32, 3>;
+  for (var k = 0u; k < 3u; k = k + 1u) {
+    var sum = weights[264u + k];
+    for (var j = 0u; j < 12u; j = j + 1u) {
+      sum += h[j] * weights[228u + j * 3u + k];
+    }
+    outDelta[k] = clamp(sum * gain, -0.95, 0.95);
+  }
+
+
+      let err = (lastPred - currCenter) * clusterWeight;
+      let dOut = array<f32, 3>(err.r, err.g, err.b);
+
+      var dHidden: array<f32, 12>;
+      for (var j = 0u; j < 12u; j = j + 1u) {
+        var dh = 0.0;
+        for (var k = 0u; k < 3u; k = k + 1u) {
+          let wIdx = 228u + j * 3u + k;
+          gradAccum[wIdx] += h[j] * dOut[k];
+          dh += weights[wIdx] * dOut[k];
+        }
+        dHidden[j] = dh * (1.0 - h[j] * h[j]);
+      }
+
+      for (var k = 0u; k < 3u; k = k + 1u) {
+        gradAccum[264u + k] += dOut[k];
+      }
+
+      for (var j = 0u; j < 12u; j = j + 1u) {
+        gradAccum[216u + j] += dHidden[j];
+        for (var i = 0u; i < 18u; i = i + 1u) {
+          gradAccum[i * 12u + j] += x[i] * dHidden[j];
+        }
+      }
+
+      sampleCount += clusterWeight;
+    }
+  }
+
+  let lr = params.learningRate;
+  if (sampleCount > 0.0) {
+    let invSamples = 1.0 / sampleCount;
+    for (var idx = 0u; idx < 267u; idx = idx + 1u) {
+      let grad = clamp(gradAccum[idx] * invSamples, -0.35, 0.35);
+      velocity[idx] = velocity[idx] * 0.65 + grad * 0.35;
+
+      // Strongly damp the 3 global output biases (264..266) so spatial contours drive the effect
+      if (idx >= 264u) {
+        weights[idx] = clamp(weights[idx] * 0.90 - lr * 0.25 * velocity[idx], -0.15, 0.15);
+      } else {
+        weights[idx] = weights[idx] * 0.9985 - lr * velocity[idx];
+      }
+    }
+  }
+}
+`;
+
+const blitRenderWGSL = /* wgsl */`
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var srcSampler: sampler;
+
+struct VertexOutput {
+  @builtin(position) position: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
+  var pos = array<vec2<f32>, 4>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>( 1.0, -1.0),
+    vec2<f32>(-1.0,  1.0),
+    vec2<f32>( 1.0,  1.0)
+  );
+  var out: VertexOutput;
+  let p = pos[vertexIndex];
+  out.position = vec4<f32>(p, 0.0, 1.0);
+  out.uv = vec2<f32>(p.x * 0.5 + 0.5, 1.0 - (p.y * 0.5 + 0.5));
+  return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+  return textureSample(srcTex, srcSampler, in.uv);
+}
+`;
+
+class WebGPUNeuralPredictor {
+  constructor(device, options = {}) {
+    this.device = device;
+    this.gridWidth = options.width ?? 160;
+    this.gridHeight = options.height ?? 90;
+    this.learningRate = options.learningRate ?? 0.22; // Smoothly amplified via momentum
+    this.showNeural = options.showNeural ?? true;
+    this.frameCount = 0;
+
+    this._initResources();
+  }
+
+  _initResources() {
+    const w = this.gridWidth;
+    const h = this.gridHeight;
+
+    const blitModule = this.device.createShaderModule({ code: blitRenderWGSL });
+    this.dsPipeline = this.device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: blitModule, entryPoint: "vs_main" },
+      fragment: {
+        module: blitModule,
+        entryPoint: "fs_main",
+        targets: [{ format: "rgba8unorm" }],
+      },
+      primitive: { topology: "triangle-strip" },
+    });
+
+    this.dsSampler = this.device.createSampler({
+      magFilter: "linear",
+      minFilter: "linear",
+    });
+
+    const inferModule = this.device.createShaderModule({ code: convInferFragmentWGSL });
+    this.inferPipeline = this.device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: inferModule, entryPoint: "vs_main" },
+      fragment: {
+        module: inferModule,
+        entryPoint: "fs_main",
+        targets: [{ format: "rgba8unorm" }],
+      },
+      primitive: { topology: "triangle-strip" },
+    });
+
+    const trainModule = this.device.createShaderModule({ code: convTrainComputeWGSL });
+    this.trainPipeline = this.device.createComputePipeline({
+      layout: "auto",
+      compute: { module: trainModule, entryPoint: "main" },
+    });
+
+    const makeGridTex = () =>
+      this.device.createTexture({
+        size: [w, h],
+        format: "rgba8unorm",
+        usage:
+          GPUTextureUsage.TEXTURE_BINDING |
+          GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.COPY_SRC |
+          GPUTextureUsage.COPY_DST,
+      });
+
+    this.framePrev3Tex = makeGridTex();
+    this.framePrev2Tex = makeGridTex();
+    this.framePrev1Tex = makeGridTex();
+    this.lastPredTex = makeGridTex();
+    this.predOutTex = makeGridTex();
+
+    const totalFloats = 267;
+    const initWeights = new Float32Array(totalFloats);
+    for (let i = 0; i < totalFloats; i++) {
+      const s = Math.sin(i * 12.9898 + 78.233) * 43758.5453;
+      const rand = s - Math.floor(s);
+      initWeights[i] = (rand - 0.5) * 0.65;
+    }
+
+    this.weightsBuffer = this.device.createBuffer({
+      size: initWeights.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.weightsBuffer, 0, initWeights);
+
+    this.velocityBuffer = this.device.createBuffer({
+      size: initWeights.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.velocityBuffer, 0, new Float32Array(totalFloats));
+
+    this.paramsBuffer = this.device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+        this.inferBindGroup = this.device.createBindGroup({
+      layout: this.inferPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.weightsBuffer } },
+        { binding: 1, resource: this.framePrev1Tex.createView() },
+        { binding: 2, resource: this.lastPredTex.createView() },
+        { binding: 3, resource: this.framePrev2Tex.createView() },
+      ],
+    });
+
+
+
+    this.trainBindGroup = this.device.createBindGroup({
+      layout: this.trainPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.weightsBuffer } },
+        { binding: 1, resource: this.framePrev1Tex.createView() },
+        { binding: 2, resource: this.framePrev2Tex.createView() },
+        { binding: 3, resource: this.lastPredTex.createView() },
+        { binding: 4, resource: { buffer: this.paramsBuffer } },
+        { binding: 5, resource: { buffer: this.velocityBuffer } },
+      ],
+    });
+  }
+
+  step(commandEncoder, sceneTex) {
+    const w = this.gridWidth;
+    const h = this.gridHeight;
+
+    commandEncoder.copyTextureToTexture(
+      { texture: this.framePrev2Tex },
+      { texture: this.framePrev3Tex },
+      [w, h]
+    );
+    commandEncoder.copyTextureToTexture(
+      { texture: this.framePrev1Tex },
+      { texture: this.framePrev2Tex },
+      [w, h]
+    );
+    commandEncoder.copyTextureToTexture(
+      { texture: this.predOutTex },
+      { texture: this.lastPredTex },
+      [w, h]
+    );
+
+    const dsBindGroup = this.device.createBindGroup({
+      layout: this.dsPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: sceneTex.createView() },
+        { binding: 1, resource: this.dsSampler },
+      ],
+    });
+
+    const dsPass = commandEncoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: this.framePrev1Tex.createView(),
+          loadOp: "clear",
+          storeOp: "store",
+        },
+      ],
+    });
+    dsPass.setPipeline(this.dsPipeline);
+    dsPass.setBindGroup(0, dsBindGroup);
+    dsPass.draw(4);
+    dsPass.end();
+
+    if (this.needsReseed) {
+      commandEncoder.copyTextureToTexture(
+        { texture: this.framePrev1Tex },
+        { texture: this.framePrev2Tex },
+        [w, h]
+      );
+      commandEncoder.copyTextureToTexture(
+        { texture: this.framePrev1Tex },
+        { texture: this.framePrev3Tex },
+        [w, h]
+      );
+      commandEncoder.copyTextureToTexture(
+        { texture: this.framePrev1Tex },
+        { texture: this.lastPredTex },
+        [w, h]
+      );
+      this.needsReseed = false;
+    }
+
+
+
+
+    const paramData = new Float32Array([this.learningRate, 0, 0, 0]);
+    this.device.queue.writeBuffer(this.paramsBuffer, 0, paramData);
+
+    if (this.frameCount >= 3) {
+      const trainPass = commandEncoder.beginComputePass();
+      trainPass.setPipeline(this.trainPipeline);
+      trainPass.setBindGroup(0, this.trainBindGroup);
+      trainPass.dispatchWorkgroups(1);
+      trainPass.end();
+    }
+
+    const inferPass = commandEncoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: this.predOutTex.createView(),
+          loadOp: "clear",
+          storeOp: "store",
+        },
+      ],
+    });
+    inferPass.setPipeline(this.inferPipeline);
+    inferPass.setBindGroup(0, this.inferBindGroup);
+    inferPass.draw(4);
+    inferPass.end();
+
+    this.frameCount++;
+  }
+}
+
+
+
+// ============================================================================
+// 3. Main Application Initialization & Render Loop (Dual Stream + Blue Key)
+// ============================================================================
+
+async function init() {
+  const canvas = document.getElementById("glcanvas");
+
+  if (!navigator.gpu) {
+    console.error("WebGPU is not supported in this browser.");
+    return;
+  }
+
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    console.error("No WebGPU adapter found.");
+    return;
+  }
+  const device = await adapter.requestDevice();
+  const context = canvas.getContext("webgpu");
+  const presentationFormat = navigator.gpu.getPreferredCanvasFormat();
+
+  context.configure({
+    device,
+    format: presentationFormat,
+    alphaMode: "opaque",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
+  });
+
+  const soundtrack = new WebGPUOpticalSoundtrack(device, {
+    gain: 0.65,
+    workletUrl: "./scripts/optical-worklet.js",
+  });
+
+  const neuralPredictor = new WebGPUNeuralPredictor(device, {
+    width: 160,
+    height: 90,
+    learningRate: 0.16,
+    showNeural: true, // 'N' = pure un-tinted neural output, 'O' = original composited streams
+  });
+
+  // Dual-Stream Compositor with Blue-Screen Chroma Key on the Top Layer
+  const shaderModule = device.createShaderModule({
+    code: `
+      struct Uniforms {
+        canvasAspect: f32,
+        baseStreamAspect: f32,
+        topStreamAspect: f32,
+        keyThreshold: f32,
+        bgColor: vec3<f32>,
+        keySoftness: f32,
+      };
+
+      @group(0) @binding(0) var<uniform> u: Uniforms;
+      @group(0) @binding(1) var mediaSampler: sampler;
+      @group(0) @binding(2) var baseStreamTex: texture_2d<f32>;
+      @group(0) @binding(3) var topStreamTex: texture_2d<f32>;
+
+      struct VertexOutput {
+        @builtin(position) position: vec4<f32>,
+        @location(0) uv: vec2<f32>,
+      };
+
+      @vertex
+      fn vs_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
+        var pos = array<vec2<f32>, 4>(
+          vec2<f32>(-1.0, -1.0),
+          vec2<f32>( 1.0, -1.0),
+          vec2<f32>(-1.0,  1.0),
+          vec2<f32>( 1.0,  1.0)
+        );
+        var out: VertexOutput;
+        let p = pos[vertexIndex];
+        out.position = vec4<f32>(p, 0.0, 1.0);
+        out.uv = vec2<f32>(p.x * 0.5 + 0.5, 1.0 - (p.y * 0.5 + 0.5));
+        return out;
+      }
+
+      fn containUV(uv: vec2<f32>, canvasAspect: f32, mediaAspect: f32) -> vec2<f32> {
+        var scale = vec2<f32>(1.0, 1.0);
+        if (canvasAspect > mediaAspect) {
+          scale.x = mediaAspect / canvasAspect;
+        } else {
+          scale.y = canvasAspect / mediaAspect;
+        }
+        return (uv - 0.5) / scale + 0.5;
+      }
+
+    // Computes alpha mask where a wider range of blue-dominant pixels become transparent (0.0)
+    fn blueKeyAlpha(rgb: vec3<f32>, threshold: f32, softness: f32) -> f32 {
+    // Weight green slightly lower so cyan-blues and sky tones also key out
+        let maxOther = max(rgb.r, rgb.g * 0.85);
+        let blueness = rgb.b - maxOther;
+        return 1.0 - smoothstep(threshold, threshold + softness, blueness);
+    }
+
+      @fragment
+      fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+        let bg = vec4<f32>(u.bgColor, 0.0);
+
+        // 1. Bottom Layer (Base Stream)
+        var baseUV = containUV(in.uv, u.canvasAspect, u.baseStreamAspect);
+        baseUV.y += 0.025;
+        let baseSample = textureSample(baseStreamTex, mediaSampler, baseUV);
+        var baseColor = bg.rgb;
+        var inBounds = 0.0;
+        if (baseUV.x >= 0.0 && baseUV.x <= 1.0 && baseUV.y >= 0.05 && baseUV.y <= 1.0) {
+          baseColor = baseSample.rgb;
+          inBounds = 1.0;
+        }
+
+        // 2. Top Layer (Overlay Stream with Blue Chroma Key)
+        var topUV = containUV(in.uv, u.canvasAspect, u.topStreamAspect);
+        topUV.y += 0.025;
+        let topSample = textureSample(topStreamTex, mediaSampler, topUV);
+        var topAlpha = 0.0;
+        if (topUV.x >= 0.0 && topUV.x <= 1.0 && topUV.y >= 0.05 && topUV.y <= 1.0) {
+          topAlpha = blueKeyAlpha(topSample.rgb, u.keyThreshold, u.keySoftness);
+          inBounds = 1.0;
+        }
+
+        let composited = mix(baseColor, topSample.rgb, topAlpha);
+        return vec4<f32>(composited, inBounds);
+      }
+    `,
+  });
+
+  const pipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: shaderModule, entryPoint: "vs_main" },
+    fragment: {
+      module: shaderModule,
+      entryPoint: "fs_main",
+      targets: [{ format: presentationFormat }],
+    },
+    primitive: { topology: "triangle-strip" },
+  });
+
+  const displayShaderModule = device.createShaderModule({
+    code: `
+      struct DisplayUniforms {
+        showNeural: f32,
+        pad0: f32,
+        pad1: f32,
+        pad2: f32,
+      };
+
+      @group(0) @binding(0) var<uniform> display: DisplayUniforms;
+      @group(0) @binding(1) var linearSampler: sampler;
+      @group(0) @binding(2) var baseSceneTex: texture_2d<f32>;
+      @group(0) @binding(3) var neuralPredTex: texture_2d<f32>;
+
+      struct VertexOutput {
+        @builtin(position) position: vec4<f32>,
+        @location(0) uv: vec2<f32>,
+      };
+
+      @vertex
+      fn vs_main(@builtin(vertex_index) vertexIndex: u32) -> VertexOutput {
+        var pos = array<vec2<f32>, 4>(
+          vec2<f32>(-1.0, -1.0),
+          vec2<f32>( 1.0, -1.0),
+          vec2<f32>(-1.0,  1.0),
+          vec2<f32>( 1.0,  1.0)
+        );
+        var out: VertexOutput;
+        let p = pos[vertexIndex];
+        out.position = vec4<f32>(p, 0.0, 1.0);
+        out.uv = vec2<f32>(p.x * 0.5 + 0.5, 1.0 - (p.y * 0.5 + 0.5));
+        return out;
+      }
+
+      @fragment
+      fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+        let baseSample = textureSample(baseSceneTex, linearSampler, in.uv);
+        if (baseSample.a < 0.5) {
+          return vec4<f32>(19.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0, 1.0);
+        }
+        let predColor = textureSample(neuralPredTex, linearSampler, in.uv).rgb;
+
+        let selector = step(0.5, display.showNeural);
+        let outColor = mix(baseSample.rgb, predColor, selector);
+        return vec4<f32>(outColor, 1.0);
+      }
+
+    `,
+  });
+
+  const displayPipeline = device.createRenderPipeline({
+    layout: "auto",
+    vertex: { module: displayShaderModule, entryPoint: "vs_main" },
+    fragment: {
+      module: displayShaderModule,
+      entryPoint: "fs_main",
+      targets: [{ format: presentationFormat }],
+    },
+    primitive: { topology: "triangle-strip" },
+  });
+
+  const displayUniformData = new Float32Array([
+    neuralPredictor.showNeural ? 1.0 : 0.0,
+    0,
+    0,
+    0,
+  ]);
+  const displayUniformBuffer = device.createBuffer({
+    size: displayUniformData.byteLength,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+
+  // Uniform layout (32 bytes / 8 floats):
+  // [0] canvasAspect, [1] baseStreamAspect, [2] topStreamAspect, [3] keyThreshold
+  // [4..6] bgColor (vec3<f32>), [7] keySoftness
+  const uniformData = new Float32Array(8);
+  uniformData[3] = 0.01; // Blue key threshold (tune 0.04–0.20 as needed)
+  uniformData[4] = 19 / 255;
+  uniformData[5] = 18 / 255;
+  uniformData[6] = 20 / 255;
+  uniformData[7] = 0.18; // Blue key edge softness
+
+  const uniformBuffer = device.createBuffer({
+    size: uniformData.byteLength,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+
+  const sampler = device.createSampler({
+    magFilter: "linear",
+    minFilter: "linear",
+    addressModeU: "clamp-to-edge",
+    addressModeV: "clamp-to-edge",
+  });
+
+  function createMediaTexture(width, height) {
+    const tex = device.createTexture({
+      size: [width, height],
+      format: "rgba8unorm",
+      usage:
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    device.queue.writeTexture(
+      { texture: tex },
+      new Uint8Array(width * height * 4),
+      { bytesPerRow: width * 4 },
+      [width, height]
+    );
+    return tex;
+  }
+
+  const STREAM_WIDTH = 640;
+  const STREAM_HEIGHT = 360;
+
+  let baseStreamTex = createMediaTexture(STREAM_WIDTH, STREAM_HEIGHT);
+  let topStreamTex = createMediaTexture(STREAM_WIDTH, STREAM_HEIGHT);
+  let bindGroup = null;
+
+  function rebuildBindGroup() {
+    bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: sampler },
+        { binding: 2, resource: baseStreamTex.createView() },
+        { binding: 3, resource: topStreamTex.createView() },
+      ],
+    });
+  }
+  rebuildBindGroup();
+
+  let sceneTex = null;
+  let finalTex = null;
+  let displayBindGroup = null;
+
+  function createSceneTextures(width, height) {
+    if (sceneTex) sceneTex.destroy();
+    if (finalTex) finalTex.destroy();
+
+    sceneTex = device.createTexture({
+      size: [width, height],
+      format: presentationFormat,
+      usage:
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC,
+    });
+
+    finalTex = device.createTexture({
+      size: [width, height],
+      format: presentationFormat,
+      usage:
+        GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.TEXTURE_BINDING |
+        GPUTextureUsage.COPY_SRC,
+    });
+
+    displayBindGroup = device.createBindGroup({
+      layout: displayPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: displayUniformBuffer } },
+        { binding: 1, resource: sampler },
+        { binding: 2, resource: sceneTex.createView() },
+        { binding: 3, resource: neuralPredictor.predOutTex.createView() },
+      ],
+    });
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    createSceneTextures(canvas.width, canvas.height);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+  // ==========================================================================
+  // 4. Dual Stream Slot Management & Polling (with Truncated-Frame Protection)
+  // ==========================================================================
+
+  const WORKER_BASE_URL = "https://stream0.jgang1.workers.dev";
+  const TOTAL_STREAMS = 7;
+
+  const STREAM_POLL_INTERVALS = {
+    0: 15000,
+    1: 15000,
+    2: 15000,
+    3: 1000,
+    4: 15000,
+    5: 15000,
+    6: 15000,
+  };
+
+  const cropCanvas = document.createElement("canvas");
+  cropCanvas.width = STREAM_WIDTH;
+  cropCanvas.height = STREAM_HEIGHT;
+  const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
+  const checkCanvas = document.createElement("canvas");
+  checkCanvas.width = 64;
+  checkCanvas.height = 64;
+  const checkCtx = checkCanvas.getContext("2d", { willReadFrequently: true });
+
+  // Detects both flat-gray truncation AND vertically-smeared incomplete JPEG scanlines
+  function isImageComplete(img) {
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    if (w < 32 || h < 32) return false;
+
+    // Sample the bottom 16 pixel rows of the actual image at 64px width
+    const sampleH = Math.min(16, h);
+    checkCtx.drawImage(img, 0, h - sampleH, w, sampleH, 0, 0, 64, sampleH);
+    const data = checkCtx.getImageData(0, 0, 64, sampleH).data;
+
+    let horizDiff = 0;
+    let vertDiff = 0;
+    const rowStride = 64 * 4;
+
+    for (let y = 0; y < sampleH; y++) {
+      for (let x = 0; x < 64; x++) {
+        const i = y * rowStride + x * 4;
+        if (x > 0) {
+          horizDiff +=
+            Math.abs(data[i] - data[i - 4]) +
+            Math.abs(data[i + 1] - data[i - 3]) +
+            Math.abs(data[i + 2] - data[i - 2]);
+        }
+        if (y > 0) {
+          const above = i - rowStride;
+          vertDiff +=
+            Math.abs(data[i] - data[above]) +
+            Math.abs(data[i + 1] - data[above + 1]) +
+            Math.abs(data[i + 2] - data[above + 2]);
+        }
+      }
+    }
+
+    const avgHoriz = horizDiff / (sampleH * 63 * 3);
+    const avgVert = vertDiff / ((sampleH - 1) * 64 * 3);
+
+    // Reject if bottom rows are flat solid gray/black OR vertically smeared identical rows
+    return avgHoriz > 1.5 && avgVert > 1.2;
+  }
+
+
+  function createStreamSlot() {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    return {
+      img,
+      validImg: null,
+      dirty: false,
+      camIndex: -1,
+      pollTimer: null,
+    };
+  }
+
+  const baseSlot = createStreamSlot();
+  const topSlot = createStreamSlot();
+
+  function stopSlotPolling(slot) {
+    if (slot.pollTimer) {
+      clearTimeout(slot.pollTimer);
+      slot.pollTimer = null;
+    }
+  }
+
+  function fetchStreamFrame(slot, camIndex) {
+    if (slot.camIndex !== camIndex) return;
+
+    const url = `${WORKER_BASE_URL}/${camIndex}?t=${Date.now()}`;
+    const loader = new Image();
+    loader.crossOrigin = "anonymous";
+
+        loader.onload = async () => {
+      if (slot.camIndex !== camIndex) return;
+
+      try {
+        // Offloads JPEG decompression off the main render thread so 60fps never stutters
+        await loader.decode();
+        if (slot.camIndex !== camIndex) return;
+
+        if (isImageComplete(loader)) {
+          slot.validImg = loader;
+          slot.dirty = true;
+        }
+      } catch (e) {
+        // Corrupt/truncated image decode error: ignore and keep previous valid frame
+      }
+
+      const interval = STREAM_POLL_INTERVALS[camIndex] || 15000;
+      slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), interval);
+    };
+
+
+    loader.onerror = () => {
+      if (slot.camIndex !== camIndex) return;
+      const interval = STREAM_POLL_INTERVALS[camIndex] || 15000;
+      slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), interval);
+    };
+
+    loader.src = url;
+  }
+
+
+  function setSlotStream(slot, camIndex) {
+    stopSlotPolling(slot);
+    slot.camIndex = camIndex;
+    fetchStreamFrame(slot, camIndex);
+  }
+
+  function pickDistinctStreamPair(prevBase, prevTop) {
+    const pool = Array.from({ length: TOTAL_STREAMS }, (_, i) => i);
+    let baseIdx = pool[Math.floor(Math.random() * pool.length)];
+    if (baseIdx === prevBase && pool.length > 1) {
+      baseIdx = (baseIdx + 1) % TOTAL_STREAMS;
+    }
+
+    const remaining = pool.filter((i) => i !== baseIdx);
+    let topIdx = remaining[Math.floor(Math.random() * remaining.length)];
+    if (topIdx === prevTop && remaining.length > 1) {
+      topIdx = remaining[(remaining.indexOf(topIdx) + 1) % remaining.length];
+    }
+
+    return [baseIdx, topIdx];
+  }
+
+  function getRandomIntervalMs(minSec, maxSec) {
+    return (minSec + Math.random() * (maxSec - minSec)) * 1000;
+  }
+
+  let switchTimer = null;
+
+  function switchStreams(forcedBase = null, forcedTop = null) {
+    let nextBase = forcedBase;
+    let nextTop = forcedTop;
+
+    if (nextBase === null || nextTop === null) {
+      [nextBase, nextTop] = pickDistinctStreamPair(baseSlot.camIndex, topSlot.camIndex);
+    }
+
+    setSlotStream(baseSlot, nextBase);
+    setSlotStream(topSlot, nextTop);
+
+    clearTimeout(switchTimer);
+    switchTimer = setTimeout(() => switchStreams(), getRandomIntervalMs(40, 260));
+  }
+
+  const handleUserInteraction = (e) => {
+    soundtrack.start();
+
+    if (e.type === "keydown") {
+      const key = e.key.toLowerCase();
+      if (key === "n") {
+        neuralPredictor.showNeural = true;
+        console.log("Display mode: Neural Network");
+        return;
+      }
+      if (key === "o") {
+        neuralPredictor.showNeural = false;
+        console.log("Display mode: Original Composited Streams");
+        return;
+      }
+    }
+
+    switchStreams();
+  };
+  document.addEventListener("click", handleUserInteraction, { capture: true });
+  document.addEventListener("keydown", handleUserInteraction, { capture: true });
+
+  switchStreams();
+
+  // ==========================================================================
+  // 5. Main Render, Neural Prediction & Audio Extraction Loop
+  // ==========================================================================
+
+  let firstImageLoaded = false;
+
+    function uploadStreamBitmap(img, targetTex) {
+    if (!img) return;
+
+    const nw = img.naturalWidth || img.width;
+    const nh = img.naturalHeight || img.height;
+    if (nw === 0 || nh === 0) return;
+
+    try {
+      if (nw >= STREAM_WIDTH && nh >= STREAM_HEIGHT) {
+        const originX = Math.floor((nw - STREAM_WIDTH) / 2);
+        const originY = Math.floor((nh - STREAM_HEIGHT) / 2);
+
+        device.queue.copyExternalImageToTexture(
+          { source: img, origin: [originX, originY] },
+          { texture: targetTex },
+          [STREAM_WIDTH, STREAM_HEIGHT]
+        );
+      } else {
+        const scale = Math.max(STREAM_WIDTH / nw, STREAM_HEIGHT / nh);
+        const sw = STREAM_WIDTH / scale;
+        const sh = STREAM_HEIGHT / scale;
+        const sx = (nw - sw) / 2;
+        const sy = (nh - sh) / 2;
+
+        cropCtx.drawImage(img, sx, sy, sw, sh, 0, 0, STREAM_WIDTH, STREAM_HEIGHT);
+        device.queue.copyExternalImageToTexture(
+          { source: cropCanvas },
+          { texture: targetTex },
+          [STREAM_WIDTH, STREAM_HEIGHT]
+        );
+      }
+
+      if (!firstImageLoaded) {
+        firstImageLoaded = true;
+        neuralPredictor.needsReseed = true;
+      }
+    } catch (e) {
+      console.warn("Stream upload failed:", e);
+    }
+  }
+
+
+
+
+  function render() {
+
+      if (baseSlot.dirty && baseSlot.validImg) {
+      uploadStreamBitmap(baseSlot.validImg, baseStreamTex);
+      baseSlot.dirty = false;
+    }
+    if (topSlot.dirty && topSlot.validImg) {
+      uploadStreamBitmap(topSlot.validImg, topStreamTex);
+      topSlot.dirty = false;
+    }
+
+  
+
+
+    const canvasAspect = canvas.width / canvas.height;
+    const croppedStreamAspect = STREAM_WIDTH / (STREAM_HEIGHT * 0.95);
+
+    uniformData[0] = canvasAspect;
+    uniformData[1] = croppedStreamAspect;
+    uniformData[2] = croppedStreamAspect;
+    device.queue.writeBuffer(uniformBuffer, 0, uniformData);
+
+    displayUniformData[0] = neuralPredictor.showNeural ? 1.0 : 0.0;
+    device.queue.writeBuffer(displayUniformBuffer, 0, displayUniformData);
+
+    const commandEncoder = device.createCommandEncoder();
+    const currentTexture = context.getCurrentTexture();
+
+    // 1. Render composited dual streams (with blue chroma key on top layer) into `sceneTex`
+    const renderPass = commandEncoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: sceneTex.createView(),
+          clearValue: { r: 19 / 255, g: 18 / 255, b: 20 / 255, a: 1.0 },
+          loadOp: "clear",
+          storeOp: "store",
+        },
+      ],
+    });
+    renderPass.setPipeline(pipeline);
+    renderPass.setBindGroup(0, bindGroup);
+    renderPass.draw(4);
+    renderPass.end();
+
+    // 2. Train 1 KB Shared-Weight ConvNet online and predict next frame
+    neuralPredictor.step(commandEncoder, sceneTex);
+
+    // 3. Output either 100% pure Neural Network ('N') or 100% Original ('O') into `finalTex`
+    const displayPass = commandEncoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: finalTex.createView(),
+          clearValue: { r: 19 / 255, g: 18 / 255, b: 20 / 255, a: 1.0 },
+          loadOp: "clear",
+          storeOp: "store",
+        },
+      ],
+    });
+    displayPass.setPipeline(displayPipeline);
+    displayPass.setBindGroup(0, displayBindGroup);
+    displayPass.draw(4);
+    displayPass.end();
+
+    // 4. Sample the center column of `finalTex` for the pentatonic optical soundtrack
+    soundtrack.encodeSample(commandEncoder, finalTex);
+
+    // 5. Copy `finalTex` to the visible swap-chain canvas
+    commandEncoder.copyTextureToTexture(
+      { texture: finalTex },
+      { texture: currentTexture },
+      [canvas.width, canvas.height]
+    );
+
+    device.queue.submit([commandEncoder.finish()]);
+    soundtrack.readSamples();
+
+    requestAnimationFrame(render);
+  }
+
+  requestAnimationFrame(render);
+}
+
+init();
