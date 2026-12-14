@@ -39,10 +39,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let c2 = textureLoad(inputTex, vec2<u32>(x2, y), 0).rgb;
 
 
-  // Average the RGB values of the three columns, then compute luminance
-  let avgColor = (c0 + c1 + c2) / 3.0;
-  let luminance = dot(avgColor, vec3<f32>(0.2126, 0.7152, 0.0722));
-  audioOut[y] = (luminance * 2.0) - 1.0;
+  let lumaWeights = vec3<f32>(0.2126, 0.7152, 0.0722);
+  let lum0 = dot(c0, lumaWeights);
+  let lum1 = dot(c1, lumaWeights);
+  let lum2 = dot(c2, lumaWeights);
+
+  let h = dims.y;
+  audioOut[y] = (lum0 * 2.0) - 1.0;
+  audioOut[h + y] = (lum1 * 2.0) - 1.0;
+  audioOut[h * 2u + y] = (lum2 * 2.0) - 1.0;
 }
 `;
 
@@ -166,7 +171,7 @@ class WebGPUOpticalSoundtrack {
     if (this.readbackBuffer) this.readbackBuffer.destroy();
 
     this.currentHeight = height;
-    const byteSize = height * Float32Array.BYTES_PER_ELEMENT;
+    const byteSize = height * 3 * Float32Array.BYTES_PER_ELEMENT;
 
     this.storageBuffer = this.device.createBuffer({
       size: byteSize,
@@ -210,12 +215,12 @@ class WebGPUOpticalSoundtrack {
     pass.end();
 
     commandEncoder.copyBufferToBuffer(
-      this.storageBuffer,
-      0,
-      this.readbackBuffer,
-      0,
-      height * Float32Array.BYTES_PER_ELEMENT
-    );
+  this.storageBuffer,
+  0,
+  this.readbackBuffer,
+  0,
+  height * 3 * Float32Array.BYTES_PER_ELEMENT // <-- Multiply height by 3 here too
+);
   }
 
   async readSamples() {
@@ -406,144 +411,140 @@ struct TrainParams {
 @group(0) @binding(4) var<uniform> params: TrainParams;
 @group(0) @binding(5) var<storage, read_write> velocity: array<f32>;
 
+// Only 1,072 bytes total (well within WebGPU's 16,384-byte limit)
+var<workgroup> sharedGrads: array<atomic<i32>, 267>;
+var<workgroup> sharedCount: atomic<i32>;
+
 fn loadClamped(tex: texture_2d<f32>, coord: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
   let c = clamp(coord, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
   return textureLoad(tex, vec2<u32>(c), 0).rgb;
 }
 
-@compute @workgroup_size(1)
-fn main() {
+@compute @workgroup_size(16, 9)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+  // Initialize shared atomics across threads
+  if (tid < 134u) {
+    atomicStore(&sharedGrads[tid * 2u], 0);
+    if (tid * 2u + 1u < 267u) {
+      atomicStore(&sharedGrads[tid * 2u + 1u], 0);
+    }
+  }
+  if (tid == 0u) {
+    atomicStore(&sharedCount, 0);
+  }
+  workgroupBarrier();
+
   let dims = vec2<i32>(textureDimensions(prev1Tex));
-  var gradAccum: array<f32, 267>;
-  for (var i = 0u; i < 267u; i = i + 1u) {
-    gradAccum[i] = 0.0;
-  }
+  let gx = i32(lid.x);
+  let gy = i32(lid.y);
+  let sx = ((gx * 2 + 1) * dims.x) / 32;
+  let sy = ((gy * 2 + 1) * dims.y) / 18;
+  let pos = vec2<i32>(sx, sy);
 
-  let gridX = 16;
-  let gridY = 9;
-  var sampleCount = 0.0;
+  let centerSample = textureLoad(prev1Tex, vec2<u32>(pos), 0);
+  if (centerSample.a >= 0.5) {
+    let currCenter = centerSample.rgb;
+    let prevLiveCenter = loadClamped(prev2Tex, pos, dims);
+    let lastPred = loadClamped(lastPredTex, pos, dims);
 
-  for (var gy = 0; gy < gridY; gy = gy + 1) {
-    let sy = ((gy * 2 + 1) * dims.y) / (gridY * 2);
-    for (var gx = 0; gx < gridX; gx = gx + 1) {
-      let sx = ((gx * 2 + 1) * dims.x) / (gridX * 2);
-      let pos = vec2<i32>(sx, sy);
+    var x: array<f32, 18>;
+    var idx = 0u;
+    var edgeEnergy = 0.0;
 
-      let centerSample = textureLoad(prev1Tex, vec2<u32>(pos), 0);
-      if (centerSample.a < 0.5) {
-        continue;
-      }
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        let samplePos = pos + vec2<i32>(dx, dy);
+        let cLive = loadClamped(prev2Tex, samplePos, dims);
+        let cFb = loadClamped(lastPredTex, samplePos, dims);
 
-      let currCenter = centerSample.rgb;
-      let prevLiveCenter = loadClamped(prev2Tex, pos, dims);
-      let lastPred = loadClamped(lastPredTex, pos, dims);
+        let localContrast = cLive - prevLiveCenter;
+        let fbContrast = cFb - lastPred;
+        edgeEnergy += length(localContrast) + length(fbContrast) * 0.5;
 
-      // Extract matching center-referenced 3x3 spatial contrast features
-      var x: array<f32, 18>;
-      var idx = 0u;
-      var edgeEnergy = 0.0;
-
-      for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-          let samplePos = pos + vec2<i32>(dx, dy);
-          let cLive = loadClamped(prev2Tex, samplePos, dims);
-          let cFb = loadClamped(lastPredTex, samplePos, dims);
-
-          let localContrast = cLive - prevLiveCenter;
-          let fbContrast = cFb - lastPred;
-          edgeEnergy += length(localContrast) + length(fbContrast) * 0.5;
-
-          let chan = idx % 3u;
-          var diffVal = localContrast.r;
-          var fbVal = fbContrast.r;
-          if (chan == 1u) {
-            diffVal = localContrast.g;
-            fbVal = fbContrast.g;
-          }
-          if (chan == 2u) {
-            diffVal = localContrast.b;
-            fbVal = fbContrast.b;
-          }
-
-          x[idx] = diffVal * 5.5;
-          x[idx + 9u] = fbVal * 7.5;
-          idx = idx + 1u;
+        let chan = idx % 3u;
+        var diffVal = localContrast.r;
+        var fbVal = fbContrast.r;
+        if (chan == 1u) {
+          diffVal = localContrast.g;
+          fbVal = fbContrast.g;
         }
+        if (chan == 2u) {
+          diffVal = localContrast.b;
+          fbVal = fbContrast.b;
+        }
+
+        x[idx] = diffVal * 5.5;
+        x[idx + 9u] = fbVal * 7.5;
+        idx = idx + 1u;
       }
+    }
 
-      // Train primarily on textured clusters & contours rather than flat backgrounds
-      let clusterWeight = smoothstep(0.12, 0.65, edgeEnergy);
-      if (clusterWeight < 0.05) {
-        continue;
+    let clusterWeight = smoothstep(0.12, 0.65, edgeEnergy);
+    if (clusterWeight >= 0.05) {
+      var h: array<f32, 12>;
+      for (var j = 0u; j < 12u; j = j + 1u) {
+        var sum = weights[216u + j];
+        for (var i = 0u; i < 18u; i = i + 1u) {
+          sum += x[i] * weights[i * 12u + j];
+        }
+        h[j] = tanh(sum * 1.65);
       }
-
-       var h: array<f32, 12>;
-  for (var j = 0u; j < 12u; j = j + 1u) {
-    var sum = weights[216u + j];
-    for (var i = 0u; i < 18u; i = i + 1u) {
-      sum += x[i] * weights[i * 12u + j];
-    }
-    // Multiplying sum by 1.65 pushes hidden neurons into richer non-linear patterns
-    h[j] = tanh(sum * 1.65);
-  }
-
-    let gain = 1.65;
-  var outDelta: array<f32, 3>;
-  for (var k = 0u; k < 3u; k = k + 1u) {
-    var sum = weights[264u + k];
-    for (var j = 0u; j < 12u; j = j + 1u) {
-      sum += h[j] * weights[228u + j * 3u + k];
-    }
-    outDelta[k] = clamp(sum * gain, -0.95, 0.95);
-  }
-
 
       let err = (lastPred - currCenter) * clusterWeight;
       let dOut = array<f32, 3>(err.r, err.g, err.b);
+      let scale = 65536.0; // Fixed-point scaling for atomic accumulation
 
       var dHidden: array<f32, 12>;
       for (var j = 0u; j < 12u; j = j + 1u) {
         var dh = 0.0;
         for (var k = 0u; k < 3u; k = k + 1u) {
           let wIdx = 228u + j * 3u + k;
-          gradAccum[wIdx] += h[j] * dOut[k];
+          atomicAdd(&sharedGrads[wIdx], i32(h[j] * dOut[k] * scale));
           dh += weights[wIdx] * dOut[k];
         }
         dHidden[j] = dh * (1.0 - h[j] * h[j]);
       }
 
       for (var k = 0u; k < 3u; k = k + 1u) {
-        gradAccum[264u + k] += dOut[k];
+        atomicAdd(&sharedGrads[264u + k], i32(dOut[k] * scale));
       }
 
       for (var j = 0u; j < 12u; j = j + 1u) {
-        gradAccum[216u + j] += dHidden[j];
+        atomicAdd(&sharedGrads[216u + j], i32(dHidden[j] * scale));
         for (var i = 0u; i < 18u; i = i + 1u) {
-          gradAccum[i * 12u + j] += x[i] * dHidden[j];
+          atomicAdd(&sharedGrads[i * 12u + j], i32(x[i] * dHidden[j] * scale));
         }
       }
 
-      sampleCount += clusterWeight;
+      atomicAdd(&sharedCount, i32(clusterWeight * scale));
     }
   }
 
-  let lr = params.learningRate;
-  if (sampleCount > 0.0) {
-    let invSamples = 1.0 / sampleCount;
-    for (var idx = 0u; idx < 267u; idx = idx + 1u) {
-      let grad = clamp(gradAccum[idx] * invSamples, -0.35, 0.35);
-      velocity[idx] = velocity[idx] * 0.65 + grad * 0.35;
+  workgroupBarrier();
 
-      // Strongly damp the 3 global output biases (264..266) so spatial contours drive the effect
-      if (idx >= 264u) {
-        weights[idx] = clamp(weights[idx] * 0.90 - lr * 0.25 * velocity[idx], -0.15, 0.15);
-      } else {
-        weights[idx] = weights[idx] * 0.9985 - lr * velocity[idx];
+  if (tid == 0u) {
+    let scale = 65536.0;
+    let totalSamples = f32(atomicLoad(&sharedCount)) / scale;
+
+    let lr = params.learningRate;
+    if (totalSamples > 0.0) {
+      let invSamples = 1.0 / totalSamples;
+      for (var idx = 0u; idx < 267u; idx = idx + 1u) {
+        let sumGrad = f32(atomicLoad(&sharedGrads[idx])) / scale;
+        let grad = clamp(sumGrad * invSamples, -0.35, 0.35);
+        velocity[idx] = velocity[idx] * 0.65 + grad * 0.35;
+
+        if (idx >= 264u) {
+          weights[idx] = clamp(weights[idx] * 0.90 - lr * 0.25 * velocity[idx], -0.15, 0.15);
+        } else {
+          weights[idx] = weights[idx] * 0.9985 - lr * velocity[idx];
+        }
       }
     }
   }
 }
 `;
+
 
 const blitRenderWGSL = /* wgsl */`
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
@@ -693,7 +694,7 @@ class WebGPUNeuralPredictor {
     });
   }
 
-  step(commandEncoder, sceneTex) {
+  step(commandEncoder, sceneTex, allowTrain = true) {
     const w = this.gridWidth;
     const h = this.gridHeight;
 
@@ -760,7 +761,7 @@ class WebGPUNeuralPredictor {
     const paramData = new Float32Array([this.learningRate, 0, 0, 0]);
     this.device.queue.writeBuffer(this.paramsBuffer, 0, paramData);
 
-    if (this.frameCount >= 3) {
+    if (allowTrain && this.frameCount >= 3 && this.frameCount % 2 === 0) {
       const trainPass = commandEncoder.beginComputePass();
       trainPass.setPipeline(this.trainPipeline);
       trainPass.setBindGroup(0, this.trainBindGroup);
@@ -813,11 +814,10 @@ async function init() {
     device,
     format: presentationFormat,
     alphaMode: "opaque",
-    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
   });
 
   const soundtrack = new WebGPUOpticalSoundtrack(device, {
-    gain: 0.65,
+    gain: 0.32,
     workletUrl: "./scripts/optical-worklet.js",
   });
 
@@ -1127,58 +1127,13 @@ async function init() {
   checkCanvas.width = 64;
   checkCanvas.height = 64;
   const checkCtx = checkCanvas.getContext("2d", { willReadFrequently: true });
-
-  // Detects both flat-gray truncation AND vertically-smeared incomplete JPEG scanlines
-  function isImageComplete(img) {
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
-    if (w < 32 || h < 32) return false;
-
-    // Sample the bottom 16 pixel rows of the actual image at 64px width
-    const sampleH = Math.min(16, h);
-    checkCtx.drawImage(img, 0, h - sampleH, w, sampleH, 0, 0, 64, sampleH);
-    const data = checkCtx.getImageData(0, 0, 64, sampleH).data;
-
-    let horizDiff = 0;
-    let vertDiff = 0;
-    const rowStride = 64 * 4;
-
-    for (let y = 0; y < sampleH; y++) {
-      for (let x = 0; x < 64; x++) {
-        const i = y * rowStride + x * 4;
-        if (x > 0) {
-          horizDiff +=
-            Math.abs(data[i] - data[i - 4]) +
-            Math.abs(data[i + 1] - data[i - 3]) +
-            Math.abs(data[i + 2] - data[i - 2]);
-        }
-        if (y > 0) {
-          const above = i - rowStride;
-          vertDiff +=
-            Math.abs(data[i] - data[above]) +
-            Math.abs(data[i + 1] - data[above + 1]) +
-            Math.abs(data[i + 2] - data[above + 2]);
-        }
-      }
-    }
-
-    const avgHoriz = horizDiff / (sampleH * 63 * 3);
-    const avgVert = vertDiff / ((sampleH - 1) * 64 * 3);
-
-    // Reject if bottom rows are flat solid gray/black OR vertically smeared identical rows
-    return avgHoriz > 1.5 && avgVert > 1.2;
-  }
-
-
   function createStreamSlot() {
-    const img = new Image();
-    img.crossOrigin = "anonymous";
     return {
-      img,
       validImg: null,
       dirty: false,
       camIndex: -1,
       pollTimer: null,
+      abortController: null,
     };
   }
 
@@ -1190,44 +1145,147 @@ async function init() {
       clearTimeout(slot.pollTimer);
       slot.pollTimer = null;
     }
+    if (slot.abortController) {
+      slot.abortController.abort();
+      slot.abortController = null;
+    }
   }
-
-  function fetchStreamFrame(slot, camIndex) {
+  async function fetchStreamFrame(slot, camIndex) {
     if (slot.camIndex !== camIndex) return;
 
-    const url = `${WORKER_BASE_URL}/${camIndex}?t=${Date.now()}`;
-    const loader = new Image();
-    loader.crossOrigin = "anonymous";
+    const controller = new AbortController();
+    slot.abortController = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    let succeeded = false;
 
-        loader.onload = async () => {
-      if (slot.camIndex !== camIndex) return;
+    try {
+      const url = `${WORKER_BASE_URL}/?cam=${camIndex}&t=${Date.now()}`;
+      const res = await fetch(url, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
 
-      try {
-        // Offloads JPEG decompression off the main render thread so 60fps never stutters
-        await loader.decode();
-        if (slot.camIndex !== camIndex) return;
+      if (!res.ok || slot.camIndex !== camIndex) return;
 
-        if (isImageComplete(loader)) {
-          slot.validImg = loader;
-          slot.dirty = true;
+      const contentType = res.headers.get("content-type") || "";
+
+      // CASE 1: Live MJPEG stream (multipart/x-mixed-replace)
+      if (contentType.includes("multipart/x-mixed-replace")) {
+        clearTimeout(timeoutId); // Live stream stays open; don't abort at 12s
+        const reader = res.body.getReader();
+        let buffer = new Uint8Array(0);
+
+        while (slot.camIndex === camIndex) {
+          const { done, value } = await reader.read();
+          if (done || slot.camIndex !== camIndex) break;
+
+          // Append incoming chunk
+          const combined = new Uint8Array(buffer.length + value.length);
+          combined.set(buffer);
+          combined.set(value, buffer.length);
+          buffer = combined;
+
+          // Find JPEG Start-Of-Image (0xFF 0xD8) and End-Of-Image (0xFF 0xD9)
+          let soi = -1;
+          for (let i = 0; i < buffer.length - 1; i++) {
+            if (buffer[i] === 0xff && buffer[i + 1] === 0xd8) {
+              soi = i;
+              break;
+            }
+          }
+
+          if (soi !== -1) {
+            let eoi = -1;
+            for (let i = soi + 2; i < buffer.length - 1; i++) {
+              if (buffer[i] === 0xff && buffer[i + 1] === 0xd9) {
+                eoi = i + 2;
+                break;
+              }
+            }
+
+            if (eoi !== -1) {
+              const jpegBytes = buffer.slice(soi, eoi);
+              buffer = buffer.slice(eoi); // Keep remaining bytes for next frame
+
+              try {
+                const blob = new Blob([jpegBytes], { type: "image/jpeg" });
+                const bitmap = await createImageBitmap(blob);
+                if (slot.camIndex === camIndex) {
+                  if (slot.validImg) slot.validImg.close();
+                  slot.validImg = bitmap;
+                  slot.dirty = true;
+                  slot.failCount = 0;
+                  succeeded = true;
+                } else {
+                  bitmap.close();
+                }
+              } catch {
+                // Skip any corrupted frame inside the MJPEG stream
+              }
+            }
+          }
+
+          // Prevent unbounded memory growth if boundary has no valid JPEG
+          if (buffer.length > 2 * 1024 * 1024) {
+            buffer = new Uint8Array(0);
+          }
         }
-      } catch (e) {
-        // Corrupt/truncated image decode error: ignore and keep previous valid frame
+
+        reader.cancel().catch(() => {});
+        return;
       }
 
-      const interval = STREAM_POLL_INTERVALS[camIndex] || 15000;
-      slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), interval);
-    };
+      // CASE 2: Standard single image (image/jpeg, image/png, etc.)
+      if (!contentType.startsWith("image/")) {
+        console.warn(`Stream ${camIndex} returned non-image type:`, contentType);
+        return;
+      }
 
+      const blob = await res.blob();
+      if (blob.size < 512 || slot.camIndex !== camIndex) return;
 
-    loader.onerror = () => {
-      if (slot.camIndex !== camIndex) return;
-      const interval = STREAM_POLL_INTERVALS[camIndex] || 15000;
-      slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), interval);
-    };
+      const bitmap = await createImageBitmap(blob);
 
-    loader.src = url;
+      if (slot.camIndex !== camIndex) {
+        bitmap.close();
+        return;
+      }
+
+      if (slot.validImg) slot.validImg.close();
+      slot.validImg = bitmap;
+      slot.dirty = true;
+      slot.failCount = 0;
+      succeeded = true;
+    } catch (e) {
+      if (e.name !== "AbortError") {
+        console.warn(`Stream ${camIndex} frame error:`, e.message);
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      if (slot.camIndex === camIndex) {
+        if (!succeeded) {
+  slot.failCount = (slot.failCount || 0) + 1;
+  if (slot.failCount >= 3) {
+    slot.failCount = 0;
+    if (lockCam0Top && slot === topSlot) {
+      // Just retry cam 0 instead of rotating streams
+      slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), 2000);
+    } else {
+      switchStreams();
+    }
+    return;
   }
+}
+
+        const interval = succeeded
+          ? STREAM_POLL_INTERVALS[camIndex] || 15000
+          : 2000;
+        slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), interval);
+      }
+    }
+  }
+
+
 
 
   function setSlotStream(slot, camIndex) {
@@ -1235,45 +1293,66 @@ async function init() {
     slot.camIndex = camIndex;
     fetchStreamFrame(slot, camIndex);
   }
+let lockCam0Top = false;
 
-  function pickDistinctStreamPair(prevBase, prevTop) {
-    const pool = Array.from({ length: TOTAL_STREAMS }, (_, i) => i);
-    let baseIdx = pool[Math.floor(Math.random() * pool.length)];
-    if (baseIdx === prevBase && pool.length > 1) {
-      baseIdx = (baseIdx + 1) % TOTAL_STREAMS;
+function pickDistinctStreamPair(prevBase, prevTop) {
+  const pool = Array.from({ length: TOTAL_STREAMS }, (_, i) => i);
+
+  if (lockCam0Top) {
+    const basePool = pool.filter((i) => i !== 0);
+    let baseIdx = basePool[Math.floor(Math.random() * basePool.length)];
+    if (baseIdx === prevBase && basePool.length > 1) {
+      baseIdx = basePool[(basePool.indexOf(baseIdx) + 1) % basePool.length];
     }
-
-    const remaining = pool.filter((i) => i !== baseIdx);
-    let topIdx = remaining[Math.floor(Math.random() * remaining.length)];
-    if (topIdx === prevTop && remaining.length > 1) {
-      topIdx = remaining[(remaining.indexOf(topIdx) + 1) % remaining.length];
-    }
-
-    return [baseIdx, topIdx];
+    return [baseIdx, 0];
   }
+
+  let baseIdx = pool[Math.floor(Math.random() * pool.length)];
+  if (baseIdx === prevBase && pool.length > 1) {
+    baseIdx = (baseIdx + 1) % TOTAL_STREAMS;
+  }
+
+  const remaining = pool.filter((i) => i !== baseIdx);
+  let topIdx = remaining[Math.floor(Math.random() * remaining.length)];
+  if (topIdx === prevTop && remaining.length > 1) {
+    topIdx = remaining[(remaining.indexOf(topIdx) + 1) % remaining.length];
+  }
+
+  return [baseIdx, topIdx];
+}
+
 
   function getRandomIntervalMs(minSec, maxSec) {
     return (minSec + Math.random() * (maxSec - minSec)) * 1000;
   }
 
   let switchTimer = null;
+function switchStreams(forcedBase = null, forcedTop = null) {
+  let nextBase = forcedBase;
+  let nextTop = forcedTop;
 
-  function switchStreams(forcedBase = null, forcedTop = null) {
-    let nextBase = forcedBase;
-    let nextTop = forcedTop;
-
-    if (nextBase === null || nextTop === null) {
-      [nextBase, nextTop] = pickDistinctStreamPair(baseSlot.camIndex, topSlot.camIndex);
-    }
-
-    setSlotStream(baseSlot, nextBase);
-    setSlotStream(topSlot, nextTop);
-
-    clearTimeout(switchTimer);
-    switchTimer = setTimeout(() => switchStreams(), getRandomIntervalMs(40, 260));
+  if (nextBase === null || nextTop === null) {
+    [nextBase, nextTop] = pickDistinctStreamPair(baseSlot.camIndex, topSlot.camIndex);
   }
 
+  if (baseSlot.camIndex !== nextBase) {
+    setSlotStream(baseSlot, nextBase);
+  }
+
+  // Only restart topSlot if its camera index actually changed
+  if (topSlot.camIndex !== nextTop) {
+    setSlotStream(topSlot, nextTop);
+  }
+
+  soundtrack.randomizeColumns();
+
+  clearTimeout(switchTimer);
+  switchTimer = setTimeout(() => switchStreams(), getRandomIntervalMs(40, 260));
+}
+
+
   const handleUserInteraction = (e) => {
+    console.log("User interaction detected:", e.type, e.key || "click");
     soundtrack.start();
 
     if (e.type === "keydown") {
@@ -1288,6 +1367,19 @@ async function init() {
         console.log("Display mode: Original Composited Streams");
         return;
       }
+
+      if (key === "j") {
+      lockCam0Top = !lockCam0Top;
+      console.log("Lock cam 0 on top:", lockCam0Top);
+      if (lockCam0Top && topSlot.camIndex !== 0) {
+        // Keep current base stream (unless it's 0) and put cam 0 on top immediately
+        const nextBase = baseSlot.camIndex === 0 ? null : baseSlot.camIndex;
+        switchStreams(nextBase, nextBase !== null ? 0 : null);
+      } else if (!lockCam0Top) {
+        switchStreams();
+      }
+      return;
+    }
     }
 
     switchStreams();
@@ -1303,11 +1395,11 @@ async function init() {
 
   let firstImageLoaded = false;
 
-    function uploadStreamBitmap(img, targetTex) {
-    if (!img) return;
+  function uploadStreamBitmap(bitmap, targetTex) {
+    if (!bitmap) return;
 
-    const nw = img.naturalWidth || img.width;
-    const nh = img.naturalHeight || img.height;
+    const nw = bitmap.width;
+    const nh = bitmap.height;
     if (nw === 0 || nh === 0) return;
 
     try {
@@ -1316,7 +1408,7 @@ async function init() {
         const originY = Math.floor((nh - STREAM_HEIGHT) / 2);
 
         device.queue.copyExternalImageToTexture(
-          { source: img, origin: [originX, originY] },
+          { source: bitmap, origin: [originX, originY] },
           { texture: targetTex },
           [STREAM_WIDTH, STREAM_HEIGHT]
         );
@@ -1327,7 +1419,7 @@ async function init() {
         const sx = (nw - sw) / 2;
         const sy = (nh - sh) / 2;
 
-        cropCtx.drawImage(img, sx, sy, sw, sh, 0, 0, STREAM_WIDTH, STREAM_HEIGHT);
+        cropCtx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, STREAM_WIDTH, STREAM_HEIGHT);
         device.queue.copyExternalImageToTexture(
           { source: cropCanvas },
           { texture: targetTex },
@@ -1349,13 +1441,17 @@ async function init() {
 
   function render() {
 
-      if (baseSlot.dirty && baseSlot.validImg) {
+    // Inside render()n
+let uploadedThisFrame = false;
+
+    if (baseSlot.dirty && baseSlot.validImg) {
       uploadStreamBitmap(baseSlot.validImg, baseStreamTex);
       baseSlot.dirty = false;
-    }
-    if (topSlot.dirty && topSlot.validImg) {
+      uploadedThisFrame = true;
+    } else if (topSlot.dirty && topSlot.validImg) {
       uploadStreamBitmap(topSlot.validImg, topStreamTex);
       topSlot.dirty = false;
+      uploadedThisFrame = true;
     }
 
   
@@ -1392,13 +1488,13 @@ async function init() {
     renderPass.end();
 
     // 2. Train 1 KB Shared-Weight ConvNet online and predict next frame
-    neuralPredictor.step(commandEncoder, sceneTex);
+    neuralPredictor.step(commandEncoder, sceneTex, !uploadedThisFrame);
 
     // 3. Output either 100% pure Neural Network ('N') or 100% Original ('O') into `finalTex`
     const displayPass = commandEncoder.beginRenderPass({
       colorAttachments: [
         {
-          view: finalTex.createView(),
+          view: currentTexture.createView(),
           clearValue: { r: 19 / 255, g: 18 / 255, b: 20 / 255, a: 1.0 },
           loadOp: "clear",
           storeOp: "store",
@@ -1410,23 +1506,22 @@ async function init() {
     displayPass.draw(4);
     displayPass.end();
 
-    // 4. Sample the center column of `finalTex` for the pentatonic optical soundtrack
-    soundtrack.encodeSample(commandEncoder, finalTex);
+    const audioTex = neuralPredictor.showNeural
+      ? neuralPredictor.predOutTex
+      : sceneTex;
+    soundtrack.encodeSample(commandEncoder, audioTex);
 
-    // 5. Copy `finalTex` to the visible swap-chain canvas
-    commandEncoder.copyTextureToTexture(
-      { texture: finalTex },
-      { texture: currentTexture },
-      [canvas.width, canvas.height]
-    );
-
-    device.queue.submit([commandEncoder.finish()]);
+        device.queue.submit([commandEncoder.finish()]);
     soundtrack.readSamples();
 
-    requestAnimationFrame(render);
+    // Wait for the GPU to finish current work before requesting the next frame
+    // This prevents command-queue pileups that freeze clicks & console logs
+    device.queue.onSubmittedWorkDone().then(() => {
+      requestAnimationFrame(render);
+    });
   }
+requestAnimationFrame(render);
 
-  requestAnimationFrame(render);
 }
 
 init();

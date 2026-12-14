@@ -2,99 +2,138 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
 
-    // Lush C Minor 9 / Dorian harmonic voicing (Just-Intonation inspired ratios from C2 = 65.41 Hz)
-    // Eliminates dissonant beating while providing deep sub-bass and crystalline upper shimmer
-    this.scaleHz = [
-      65.41,  // C2  (1:1 sub fundamental)
-      98.11,  // G2  (3:2 fifth)
-      130.81, // C3  (2:1 octave)
-      156.97, // Eb3 (6:5 minor third)
-      196.22, // G3  (3:2 fifth)
-      235.46, // Bb3 (9:5 minor seventh)
-      261.63, // C4  (4:1 octave)
-      294.33, // D4  (9:2 warm ninth)
-      313.95, // Eb4 (12:5 minor third)
-      392.44, // G4  (6:1 fifth)
-      470.93, // Bb4 (18:5 minor seventh)
-      588.67, // D5  (9:1 crystalline ninth)
-      784.88  // G5  (12:1 high shimmer)
+    // Column 0: Bass Drone frequencies (C2, G2, C3)
+    this.droneHz = [65.41, 98.11, 130.81];
+
+    // Column 1: Mid Harmony Scale (C Minor 9 / Dorian: C3 -> G4)
+    this.midScaleHz = [
+      130.81, // C3
+      146.83, // D3
+      155.56, // Eb3
+      174.61, // F3
+      196.00, // G3
+      220.00, // A3
+      233.08, // Bb3
+      261.63, // C4
+      293.66, // D4
+      311.13, // Eb4
+      349.23, // F4
+      392.00  // G4
     ];
 
-    this.numBands = this.scaleHz.length;
-    this.phasesA = new Float32Array(this.numBands);
-    this.phasesB = new Float32Array(this.numBands);
-    this.lfoPhases = new Float32Array(this.numBands);
-    this.lfoRates = new Float32Array(this.numBands);
-    this.detuneHz = new Float32Array(this.numBands);
+    // Column 2: High Harmony Scale (G4 -> D6)
+    this.highScaleHz = [
+      392.00, // G4
+      440.00, // A4
+      466.16, // Bb4
+      523.25, // C5
+      587.33, // D5
+      622.25, // Eb5
+      698.46, // F5
+      783.99, // G5
+      880.00, // A5
+      932.33, // Bb5
+      1046.50, // C6
+      1174.66  // D6
+    ];
 
-    this.currentGains = new Float32Array(this.numBands);
-    this.targetGains = new Float32Array(this.numBands);
+    // Voice allocation:
+    // Voices 0..2 = Column 0 (Drone)
+    // Voice  3    = Column 1 (Mid Harmony Note)
+    // Voice  4    = Column 2 (High Harmony Note)
+    this.numVoices = 5;
+    this.phasesA = new Float32Array(this.numVoices);
+    this.phasesB = new Float32Array(this.numVoices);
+    this.lfoPhases = new Float32Array(this.numVoices);
+    this.lfoRates = new Float32Array([0.07, 0.11, 0.15, 0.22, 0.29]);
+    this.detuneHz = new Float32Array([0.22, -0.31, 0.45, 0.65, -0.85]);
 
-    // Initialize organic analog chorus detuning and slow breathing LFOs per band
-    for (let b = 0; b < this.numBands; b++) {
-      // Stagger initial phases so oscillators don't spike together
-      this.phasesA[b] = (b * 1.618) % (Math.PI * 2);
-      this.phasesB[b] = (b * 2.718) % (Math.PI * 2);
-      this.lfoPhases[b] = (b * 0.91) % (Math.PI * 2);
+    this.currentFreqs = new Float32Array([65.41, 98.11, 130.81, 261.63, 523.25]);
+    this.targetFreqs = new Float32Array(this.currentFreqs);
 
-      // Very slow breathing rates (0.04 Hz to 0.14 Hz -> 7 to 25 second cycles)
-      this.lfoRates[b] = 0.04 + (b / this.numBands) * 0.10;
+    this.currentGains = new Float32Array(this.numVoices);
+    this.targetGains = new Float32Array(this.numVoices);
 
-      // Gentle chorus detune: tighter in the bass, wider shimmer in the highs
-      const sign = b % 2 === 0 ? 1 : -1;
-      this.detuneHz[b] = sign * (0.18 + (b / this.numBands) * 0.85);
+    // Track previous luminosity & scale degree for Columns 1 and 2 to detect changes
+    this.prevColLuma = new Float32Array([0.5, 0.5, 0.5]);
+    this.prevNoteIdx = new Int32Array([-1, -1, -1]);
+    this.holdFrames = new Int32Array(3);
+
+    for (let v = 0; v < this.numVoices; v++) {
+      this.phasesA[v] = (v * 1.618) % (Math.PI * 2);
+      this.phasesB[v] = (v * 2.718) % (Math.PI * 2);
+      this.lfoPhases[v] = (v * 0.91) % (Math.PI * 2);
     }
 
-    // Warm starting ambient pad chord (C2, G2, C3, G3, D4)
-    this.targetGains[0] = 0.09;
-    this.targetGains[1] = 0.06;
-    this.targetGains[2] = 0.05;
-    this.targetGains[4] = 0.04;
-    this.targetGains[7] = 0.03;
-
     this.port.onmessage = (event) => {
-      const column = event.data;
-      if (!column || column.length === 0) return;
+      const data = event.data;
+      if (!data || data.length < 3) return;
 
-      const len = column.length;
-      const bandSize = Math.max(1, Math.floor(len / this.numBands));
+      const totalLen = data.length;
+      const colLen = Math.floor(totalLen / 3);
 
-      let meanLuma = 0;
-      const lumaCol = new Float32Array(len);
-      for (let i = 0; i < len; i++) {
-        const l = Math.max(0, Math.min(1, (column[i] + 1.0) * 0.5));
-        lumaCol[i] = l;
-        meanLuma += l;
-      }
-      meanLuma /= len;
-
-      for (let b = 0; b < this.numBands; b++) {
-        const flippedBand = this.numBands - 1 - b;
-        const start = flippedBand * bandSize;
-        const end = flippedBand === this.numBands - 1 ? len : start + bandSize;
-
-        let sum = 0;
-        let count = 0;
-        for (let i = start; i < end; i++) {
-          const contrast = Math.abs(lumaCol[i] - meanLuma);
-          // Emphasize visual contours & glowing neural clusters
-          sum += lumaCol[i] * 0.30 + contrast * 1.85;
-          count++;
+      // --- COLUMN 0: CONTINUOUS BASS DRONE ---
+      {
+        let sumLuma = 0;
+        let sumContrast = 0;
+        for (let i = 0; i < colLen; i++) {
+          const l = Math.max(0, Math.min(1, (data[i] + 1.0) * 0.5));
+          sumLuma += l;
         }
+        const meanLuma = sumLuma / colLen;
+        for (let i = 0; i < colLen; i++) {
+          const l = Math.max(0, Math.min(1, (data[i] + 1.0) * 0.5));
+          sumContrast += Math.abs(l - meanLuma);
+        }
+        const avgContrast = sumContrast / colLen;
 
-        const avgEnergy = count > 0 ? sum / count : 0;
+        // Drone stays steadily present with gentle brightness/contrast breathing
+        const droneBase = 0.08 + meanLuma * 0.08 + avgContrast * 0.14;
+        this.targetGains[0] = Math.min(0.22, droneBase);
+        this.targetGains[1] = Math.min(0.16, droneBase * 0.72);
+        this.targetGains[2] = Math.min(0.12, (0.03 + avgContrast * 0.25));
+      }
 
-        // Soft noise-gate threshold so quiet backgrounds stay serene instead of muddy
-        const gatedEnergy = Math.max(0, avgEnergy - 0.08);
+      // --- COLUMNS 1 & 2: QUANTIZED HARMONIC NOTES ON LUMINOSITY CHANGE ---
+      const harmonyCols = [
+        { col: 1, voice: 3, scale: this.midScaleHz, maxGain: 0.28 },
+        { col: 2, voice: 4, scale: this.highScaleHz, maxGain: 0.22 }
+      ];
 
-        // Give sub-bass (b=0,1) warm presence and gently taper the highest overtones
-        const registerTaper = b < 2 ? 1.15 : 1.0 - (b / this.numBands) * 0.42;
-        const baseBed = b === 0 || b === 1 || b === 4 ? 0.035 : 0.0;
+      for (const cfg of harmonyCols) {
+        const offset = cfg.col * colLen;
+        let sumLuma = 0;
 
-        this.targetGains[b] = Math.min(
-          0.26,
-          baseBed + Math.pow(gatedEnergy, 1.45) * 0.36 * registerTaper
-        );
+        // Weight the middle-to-upper region slightly more so sky/motion triggers clearly
+        for (let i = 0; i < colLen; i++) {
+          const l = Math.max(0, Math.min(1, (data[offset + i] + 1.0) * 0.5));
+          sumLuma += l;
+        }
+        const avgLuma = sumLuma / colLen;
+        const deltaLuma = Math.abs(avgLuma - this.prevColLuma[cfg.col]);
+        this.prevColLuma[cfg.col] = avgLuma;
+
+        // Map luminosity (0.0..1.0) to a quantized scale note index
+        const scaled = Math.pow(avgLuma, 0.95) * (cfg.scale.length - 1);
+        const noteIdx = Math.max(0, Math.min(cfg.scale.length - 1, Math.round(scaled)));
+
+        const noteChanged = noteIdx !== this.prevNoteIdx[cfg.col];
+        const significantShift = deltaLuma > 0.018;
+
+        if (noteChanged || significantShift) {
+          this.prevNoteIdx[cfg.col] = noteIdx;
+          this.targetFreqs[cfg.voice] = cfg.scale[noteIdx];
+
+          // Trigger a note envelope proportional to how strongly the brightness changed
+          const velocity = Math.min(1.0, 0.45 + deltaLuma * 14.0);
+          this.targetGains[cfg.voice] = cfg.maxGain * velocity;
+          this.holdFrames[cfg.col] = 6; // Hold peak briefly before decaying
+        } else if (this.holdFrames[cfg.col] > 0) {
+          this.holdFrames[cfg.col]--;
+        } else {
+          // Decay back toward silence when luminosity is static
+          this.targetGains[cfg.voice] = 0.0;
+        }
       }
     };
   }
@@ -108,58 +147,66 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
     const twoPi = Math.PI * 2;
     const invSampleRate = 1.0 / sampleRate;
 
+    // Stereo panning for the 5 voices:
+    // [Drone C2, Drone G2, Drone C3, Mid Harmony, High Harmony]
+    const voicePan = [0.0, -0.18, 0.18, -0.42, 0.42];
+
     for (let i = 0; i < left.length; i++) {
       let sumL = 0.0;
       let sumR = 0.0;
 
-      for (let b = 0; b < this.numBands; b++) {
-        // Asymmetric envelope: smooth bloom on attack, long dreamy tail on release
-        const target = this.targetGains[b];
-        const current = this.currentGains[b];
-        const envCoeff = target > current ? 0.00035 : 0.00009;
-        this.currentGains[b] += (target - current) * envCoeff;
+      for (let v = 0; v < this.numVoices; v++) {
+        // Fast pitch snap (0.04) so quantized notes lock in cleanly without rubbery pitch bends
+        this.currentFreqs[v] += (this.targetFreqs[v] - this.currentFreqs[v]) * 0.04;
 
-        const gain = this.currentGains[b];
+        // Plucked/bell envelope for harmony voices (3 & 4), slow swell for drone (0..2)
+        const isHarmony = v >= 3;
+        const attack = isHarmony ? 0.0065 : 0.0008;
+        const release = isHarmony ? 0.00028 : 0.0004;
+
+        const target = this.targetGains[v];
+        const current = this.currentGains[v];
+        const envCoeff = target > current ? attack : release;
+        this.currentGains[v] += (target - current) * envCoeff;
+
+        const gain = this.currentGains[v];
         if (gain > 0.00001) {
-          // Slow breathing modulation per harmonic band
-          const lfo = 0.72 + 0.28 * Math.sin(this.lfoPhases[b]);
+          const lfoDepth = isHarmony ? 0.15 : 0.35;
+          const lfo = (1.0 - lfoDepth) + lfoDepth * (0.5 + 0.5 * Math.sin(this.lfoPhases[v]));
           const effectiveGain = gain * lfo;
 
-          const pA = this.phasesA[b];
-          const pB = this.phasesB[b];
+          const pA = this.phasesA[v];
+          const pB = this.phasesB[v];
 
-          // Timbre shifts smoothly by register: pure warm sine in bass, glassy bell overtones in highs
-          const highMix = (b / this.numBands) * 0.22;
-          const voiceA = Math.sin(pA) * (1.0 - highMix) + Math.sin(pA * 2.0) * highMix;
-          const voiceB = Math.sin(pB) * (1.0 - highMix) + Math.sin(pB * 3.0) * (highMix * 0.45);
+          // Warm fundamental + gentle octave/fifth harmonic overtone for bell-like clarity
+          const overtoneMix = isHarmony ? 0.22 : 0.12;
+          const voiceA = Math.sin(pA) * (1.0 - overtoneMix) + Math.sin(pA * 2.0) * overtoneMix;
+          const voiceB = Math.sin(pB) * (1.0 - overtoneMix) + Math.sin(pB * 3.0) * (overtoneMix * 0.35);
 
-          // Gentle stereo panning: bass centered, upper harmonics drift left/right
-          const pan = (b < 2 ? 0.0 : Math.sin(this.lfoPhases[b] * 0.7) * 0.65);
-          const gainL = effectiveGain * (0.5 - pan * 0.35);
-          const gainR = effectiveGain * (0.5 + pan * 0.35);
+          const pan = voicePan[v] + Math.sin(this.lfoPhases[v] * 0.5) * 0.12;
+          const gainL = effectiveGain * (0.5 - pan * 0.4);
+          const gainR = effectiveGain * (0.5 + pan * 0.4);
 
           sumL += (voiceA * 0.6 + voiceB * 0.4) * gainL;
           sumR += (voiceB * 0.6 + voiceA * 0.4) * gainR;
         }
 
-        const baseFreq = this.scaleHz[b];
-        // Subtle pitch drift (+/- 0.15%) for tape-like hypnagogic warmth
-        const pitchDrift = 1.0 + Math.sin(this.lfoPhases[b]) * 0.0015;
+        const freq = this.currentFreqs[v];
+        const drift = isHarmony ? 1.0 : 1.0 + Math.sin(this.lfoPhases[v]) * 0.0012;
 
-        this.phasesA[b] += twoPi * (baseFreq * pitchDrift) * invSampleRate;
-        if (this.phasesA[b] >= twoPi) this.phasesA[b] -= twoPi;
+        this.phasesA[v] += twoPi * (freq * drift) * invSampleRate;
+        if (this.phasesA[v] >= twoPi) this.phasesA[v] -= twoPi;
 
-        this.phasesB[b] += twoPi * (baseFreq * pitchDrift + this.detuneHz[b]) * invSampleRate;
-        if (this.phasesB[b] >= twoPi) this.phasesB[b] -= twoPi;
+        this.phasesB[v] += twoPi * (freq * drift + this.detuneHz[v]) * invSampleRate;
+        if (this.phasesB[v] >= twoPi) this.phasesB[v] -= twoPi;
 
-        this.lfoPhases[b] += twoPi * this.lfoRates[b] * invSampleRate;
-        if (this.lfoPhases[b] >= twoPi) this.lfoPhases[b] -= twoPi;
+        this.lfoPhases[v] += twoPi * this.lfoRates[v] * invSampleRate;
+        if (this.lfoPhases[v] >= twoPi) this.lfoPhases[v] -= twoPi;
       }
 
-      // Soft tube-style saturation keeps chords warm and never harsh
-      left[i] = Math.tanh(sumL * 1.65);
+      left[i] = Math.tanh(sumL * 0.9);
       if (right) {
-        right[i] = Math.tanh(sumR * 1.65);
+        right[i] = Math.tanh(sumR * 0.9);
       }
     }
 
