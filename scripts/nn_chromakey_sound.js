@@ -345,11 +345,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   let clusterMask = smoothstep(0.04, 0.38, edgeEnergy);
   let motionMask = smoothstep(0.05, 0.30, motionEnergy);
 
-  var h: array<f32, 12>;
-  for (var j = 0u; j < 12u; j = j + 1u) {
-    var sum = weights[216u + j];
+  var h: array<f32, 24>;
+  for (var j = 0u; j < 24u; j = j + 1u) {
+    var sum = weights[432u + j];
     for (var i = 0u; i < 18u; i = i + 1u) {
-      sum += x[i] * weights[i * 12u + j];
+      sum += x[i] * weights[i * 24u + j];
     }
     h[j] = tanh(sum);
   }
@@ -357,12 +357,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   let gain = mix(0.0, 0.55, motionMask);
   var outDelta: array<f32, 3>;
   for (var k = 0u; k < 3u; k = k + 1u) {
-    var sum = weights[264u + k];
-    for (var j = 0u; j < 12u; j = j + 1u) {
-      sum += h[j] * weights[228u + j * 3u + k];
+    var sum = weights[528u + k];
+    for (var j = 0u; j < 24u; j = j + 1u) {
+      sum += h[j] * weights[456u + j * 3u + k];
     }
     outDelta[k] = clamp(sum * gain, -0.28, 0.28);
   }
+
 
     let rawDelta = vec3<f32>(outDelta[0], outDelta[1], outDelta[2]);
 
@@ -412,8 +413,10 @@ struct TrainParams {
 @group(0) @binding(5) var<storage, read_write> velocity: array<f32>;
 
 // Only 1,072 bytes total (well within WebGPU's 16,384-byte limit)
-var<workgroup> sharedGrads: array<atomic<i32>, 267>;
+// Change 267 -> 531:
+var<workgroup> sharedGrads: array<atomic<i32>, 531>;
 var<workgroup> sharedCount: atomic<i32>;
+
 
 fn loadClamped(tex: texture_2d<f32>, coord: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
   let c = clamp(coord, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
@@ -422,11 +425,11 @@ fn loadClamped(tex: texture_2d<f32>, coord: vec2<i32>, dims: vec2<i32>) -> vec3<
 
 @compute @workgroup_size(16, 9)
 fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
-  // Initialize shared atomics across threads
-  if (tid < 134u) {
-    atomicStore(&sharedGrads[tid * 2u], 0);
-    if (tid * 2u + 1u < 267u) {
-      atomicStore(&sharedGrads[tid * 2u + 1u], 0);
+  // Initialize shared atomics across 144 threads (4 slots per thread)
+  for (var s = 0u; s < 4u; s = s + 1u) {
+    let gIdx = tid * 4u + s;
+    if (gIdx < 531u) {
+      atomicStore(&sharedGrads[gIdx], 0);
     }
   }
   if (tid == 0u) {
@@ -481,24 +484,24 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_
 
     let clusterWeight = smoothstep(0.12, 0.65, edgeEnergy);
     if (clusterWeight >= 0.05) {
-      var h: array<f32, 12>;
-      for (var j = 0u; j < 12u; j = j + 1u) {
-        var sum = weights[216u + j];
+           var h: array<f32, 24>;
+      for (var j = 0u; j < 24u; j = j + 1u) {
+        var sum = weights[432u + j];
         for (var i = 0u; i < 18u; i = i + 1u) {
-          sum += x[i] * weights[i * 12u + j];
+          sum += x[i] * weights[i * 24u + j];
         }
         h[j] = tanh(sum * 1.65);
       }
 
       let err = (lastPred - currCenter) * clusterWeight;
       let dOut = array<f32, 3>(err.r, err.g, err.b);
-      let scale = 65536.0; // Fixed-point scaling for atomic accumulation
+      let scale = 65536.0;
 
-      var dHidden: array<f32, 12>;
-      for (var j = 0u; j < 12u; j = j + 1u) {
+      var dHidden: array<f32, 24>;
+      for (var j = 0u; j < 24u; j = j + 1u) {
         var dh = 0.0;
         for (var k = 0u; k < 3u; k = k + 1u) {
-          let wIdx = 228u + j * 3u + k;
+          let wIdx = 456u + j * 3u + k;
           atomicAdd(&sharedGrads[wIdx], i32(h[j] * dOut[k] * scale));
           dh += weights[wIdx] * dOut[k];
         }
@@ -506,19 +509,20 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_
       }
 
       for (var k = 0u; k < 3u; k = k + 1u) {
-        atomicAdd(&sharedGrads[264u + k], i32(dOut[k] * scale));
+        atomicAdd(&sharedGrads[528u + k], i32(dOut[k] * scale));
       }
 
-      for (var j = 0u; j < 12u; j = j + 1u) {
-        atomicAdd(&sharedGrads[216u + j], i32(dHidden[j] * scale));
+      for (var j = 0u; j < 24u; j = j + 1u) {
+        atomicAdd(&sharedGrads[432u + j], i32(dHidden[j] * scale));
         for (var i = 0u; i < 18u; i = i + 1u) {
-          atomicAdd(&sharedGrads[i * 12u + j], i32(x[i] * dHidden[j] * scale));
+          atomicAdd(&sharedGrads[i * 24u + j], i32(x[i] * dHidden[j] * scale));
         }
       }
 
       atomicAdd(&sharedCount, i32(clusterWeight * scale));
     }
   }
+
 
   workgroupBarrier();
 
@@ -529,17 +533,18 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_
     let lr = params.learningRate;
     if (totalSamples > 0.0) {
       let invSamples = 1.0 / totalSamples;
-      for (var idx = 0u; idx < 267u; idx = idx + 1u) {
+      for (var idx = 0u; idx < 531u; idx = idx + 1u) {
         let sumGrad = f32(atomicLoad(&sharedGrads[idx])) / scale;
         let grad = clamp(sumGrad * invSamples, -0.35, 0.35);
         velocity[idx] = velocity[idx] * 0.65 + grad * 0.35;
 
-        if (idx >= 264u) {
+        if (idx >= 528u) {
           weights[idx] = clamp(weights[idx] * 0.90 - lr * 0.25 * velocity[idx], -0.15, 0.15);
         } else {
           weights[idx] = weights[idx] * 0.9985 - lr * velocity[idx];
         }
       }
+
     }
   }
 }
@@ -644,13 +649,14 @@ class WebGPUNeuralPredictor {
     this.lastPredTex = makeGridTex();
     this.predOutTex = makeGridTex();
 
-    const totalFloats = 267;
+        const totalFloats = 531;
     const initWeights = new Float32Array(totalFloats);
     for (let i = 0; i < totalFloats; i++) {
       const s = Math.sin(i * 12.9898 + 78.233) * 43758.5453;
       const rand = s - Math.floor(s);
-      initWeights[i] = (rand - 0.5) * 0.65;
+      initWeights[i] = (rand - 0.5) * 0.45;
     }
+
 
     this.weightsBuffer = this.device.createBuffer({
       size: initWeights.byteLength,
@@ -694,13 +700,13 @@ class WebGPUNeuralPredictor {
     });
   }
 
-  reset() {
-    const totalFloats = 267;
+    reset() {
+    const totalFloats = 531;
     const initWeights = new Float32Array(totalFloats);
     for (let i = 0; i < totalFloats; i++) {
       const s = Math.sin(i * 12.9898 + 78.233) * 43758.5453;
       const rand = s - Math.floor(s);
-      initWeights[i] = (rand - 0.5) * 0.65;
+      initWeights[i] = (rand - 0.5) * 0.45;
     }
 
     // 1. Restore initial pseudo-random weights and zero out momentum velocity
@@ -712,6 +718,7 @@ class WebGPUNeuralPredictor {
     this.needsReseed = true;
     this.showNeural = true;
   }
+
 
 
     step(commandEncoder, sceneTex, allowTrain = true) {
