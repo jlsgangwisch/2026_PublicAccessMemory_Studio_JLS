@@ -862,7 +862,8 @@ async function init() {
   });
 
   // Dual-Stream Compositor with Blue-Screen Chroma Key on the Top Layer
-  const shaderModule = device.createShaderModule({
+    // Dual-Stream Compositor with Blue-Screen Chroma Key + Recursive Camera Feedback
+    const shaderModule = device.createShaderModule({
     code: `
       struct Uniforms {
         canvasAspect: f32,
@@ -871,12 +872,17 @@ async function init() {
         keyThreshold: f32,
         bgColor: vec3<f32>,
         keySoftness: f32,
+        fbZoom: f32,
+        fbAngle: f32,
+        fbAmount: f32,
+        pad0: f32,
       };
 
       @group(0) @binding(0) var<uniform> u: Uniforms;
       @group(0) @binding(1) var mediaSampler: sampler;
       @group(0) @binding(2) var baseStreamTex: texture_2d<f32>;
       @group(0) @binding(3) var topStreamTex: texture_2d<f32>;
+      @group(0) @binding(4) var feedbackTex: texture_2d<f32>;
 
       struct VertexOutput {
         @builtin(position) position: vec4<f32>,
@@ -908,13 +914,22 @@ async function init() {
         return (uv - 0.5) / scale + 0.5;
       }
 
-    // Computes alpha mask where a wider range of blue-dominant pixels become transparent (0.0)
-    fn blueKeyAlpha(rgb: vec3<f32>, threshold: f32, softness: f32) -> f32 {
-    // Weight green slightly lower so cyan-blues and sky tones also key out
+      fn blueKeyAlpha(rgb: vec3<f32>, threshold: f32, softness: f32) -> f32 {
         let maxOther = max(rgb.r, rgb.g * 0.85);
         let blueness = rgb.b - maxOther;
         return 1.0 - smoothstep(threshold, threshold + softness, blueness);
-    }
+      }
+
+      fn feedbackUV(uv: vec2<f32>, zoom: f32, angle: f32) -> vec2<f32> {
+        let centered = uv - 0.5;
+        let c = cos(angle);
+        let s = sin(angle);
+        let rotated = vec2<f32>(
+          centered.x * c - centered.y * s,
+          centered.x * s + centered.y * c
+        );
+        return rotated * zoom + 0.5;
+      }
 
       @fragment
       fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
@@ -941,11 +956,19 @@ async function init() {
           inBounds = 1.0;
         }
 
-        let composited = mix(baseColor, topSample.rgb, topAlpha);
+        let liveComposited = mix(baseColor, topSample.rgb, topAlpha);
+
+        // 3. Controlled Recursive Camera Feedback
+        let fbUV = feedbackUV(in.uv, u.fbZoom, u.fbAngle);
+        let fbColor = textureSample(feedbackTex, mediaSampler, fbUV).rgb;
+        let composited = mix(liveComposited, fbColor, u.fbAmount);
+
         return vec4<f32>(composited, inBounds);
       }
     `,
   });
+
+
 
   const pipeline = device.createRenderPipeline({
     layout: "auto",
@@ -1041,17 +1064,32 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   // Uniform layout (32 bytes / 8 floats):
   // [0] canvasAspect, [1] baseStreamAspect, [2] topStreamAspect, [3] keyThreshold
   // [4..6] bgColor (vec3<f32>), [7] keySoftness
-  const uniformData = new Float32Array(8);
-  uniformData[3] = 0.01; // Blue key threshold (tune 0.04–0.20 as needed)
+    const feedbackState = {
+    enabled: true,
+    zoom: 1.00001,
+    angle: 0.000,
+    amount: 0.35,
+  };
+
+  // Uniform layout (48 bytes / 12 floats):
+  // [0] canvasAspect, [1] baseStreamAspect, [2] topStreamAspect, [3] keyThreshold
+  // [4..6] bgColor (vec3<f32>), [7] keySoftness
+  // [8] fbZoom, [9] fbAngle, [10] fbAmount, [11] pad0
+  const uniformData = new Float32Array(12);
+  uniformData[3] = 0.04; // Blue key threshold
   uniformData[4] = 19 / 255;
   uniformData[5] = 18 / 255;
   uniformData[6] = 20 / 255;
-  uniformData[7] = 0.15; // Blue key edge softness
+  uniformData[7] = 0.12; // Blue key edge softness
+  uniformData[8] = feedbackState.zoom;
+  uniformData[9] = feedbackState.angle;
+  uniformData[10] = feedbackState.amount;
 
   const uniformBuffer = device.createBuffer({
-    size: uniformData.byteLength,
+    size: uniformData.byteLength, // 48 bytes
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+
 
   const sampler = device.createSampler({
     magFilter: "linear",
@@ -1085,7 +1123,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   let topStreamTex = createMediaTexture(STREAM_WIDTH, STREAM_HEIGHT);
   let bindGroup = null;
 
-  function rebuildBindGroup() {
+      function rebuildBindGroup() {
     bindGroup = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
       entries: [
@@ -1093,9 +1131,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         { binding: 1, resource: sampler },
         { binding: 2, resource: baseStreamTex.createView() },
         { binding: 3, resource: topStreamTex.createView() },
+        { binding: 4, resource: neuralPredictor.lastPredTex.createView() },
       ],
     });
   }
+
+
   rebuildBindGroup();
 
   let sceneTex = null;
@@ -1381,16 +1422,16 @@ function switchStreams(forcedBase = null, forcedTop = null) {
   soundtrack.randomizeColumns();
 
   clearTimeout(switchTimer);
-  switchTimer = setTimeout(() => switchStreams(), getRandomIntervalMs(40, 260));
+  switchTimer = setTimeout(() => switchStreams(), getRandomIntervalMs(3, 15));
 }
 
 
-  const handleUserInteraction = (e) => {
-    console.log("User interaction detected:", e.type, e.key || "click");
+    const handleUserInteraction = (e) => {
     soundtrack.start();
 
     if (e.type === "keydown") {
       const key = e.key.toLowerCase();
+
       if (key === "n") {
         neuralPredictor.showNeural = true;
         neuralPredictor.reset();
@@ -1402,23 +1443,74 @@ function switchStreams(forcedBase = null, forcedTop = null) {
         console.log("Display mode: Original Composited Streams");
         return;
       }
-
       if (key === "j") {
-      lockCam0Top = !lockCam0Top;
-      console.log("Lock cam 0 on top:", lockCam0Top);
-      if (lockCam0Top && topSlot.camIndex !== 0) {
-        // Keep current base stream (unless it's 0) and put cam 0 on top immediately
-        const nextBase = baseSlot.camIndex === 0 ? null : baseSlot.camIndex;
-        switchStreams(nextBase, nextBase !== null ? 0 : null);
-      } else if (!lockCam0Top) {
-        switchStreams();
+        lockCam0Top = !lockCam0Top;
+        console.log("Lock cam 0 on top:", lockCam0Top);
+        if (lockCam0Top && topSlot.camIndex !== 0) {
+          const nextBase = baseSlot.camIndex === 0 ? null : baseSlot.camIndex;
+          switchStreams(nextBase, nextBase !== null ? 0 : null);
+        } else if (!lockCam0Top) {
+          switchStreams();
+        }
+        return;
       }
-      return;
-    }
+
+      // --- Camera Feedback Controls ---
+      if (key === "f") {
+        feedbackState.enabled = !feedbackState.enabled;
+        console.log("Camera feedback:", feedbackState.enabled ? "ON" : "OFF");
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        feedbackState.zoom = Math.max(0.85, feedbackState.zoom - 0.005);
+        console.log("Feedback zoom:", feedbackState.zoom.toFixed(3));
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        feedbackState.zoom = Math.min(1.15, feedbackState.zoom + 0.005);
+        console.log("Feedback zoom:", feedbackState.zoom.toFixed(3));
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        feedbackState.angle = Math.max(-0.15, feedbackState.angle - 0.004);
+        console.log("Feedback angle:", feedbackState.angle.toFixed(3));
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        feedbackState.angle = Math.min(0.15, feedbackState.angle + 0.004);
+        console.log("Feedback angle:", feedbackState.angle.toFixed(3));
+        return;
+      }
+      if (key === "[") {
+        feedbackState.amount = Math.max(0.0, feedbackState.amount - 0.05);
+        feedbackState.enabled = feedbackState.amount > 0;
+        console.log("Feedback intensity:", feedbackState.amount.toFixed(2));
+        return;
+      }
+      if (key === "]") {
+        feedbackState.amount = Math.min(0.85, feedbackState.amount + 0.05);
+        feedbackState.enabled = true;
+        console.log("Feedback intensity:", feedbackState.amount.toFixed(2));
+        return;
+      }
+      if (key === "r") {
+        feedbackState.zoom = 0.985;
+        feedbackState.angle = 0.008;
+        feedbackState.amount = 0.42;
+        feedbackState.enabled = true;
+        console.log("Feedback reset to defaults");
+        return;
+      }
     }
 
+    // Clicking or pressing Space/Enter switches camera streams
     switchStreams();
   };
+
   document.addEventListener("click", handleUserInteraction, { capture: true });
   document.addEventListener("keydown", handleUserInteraction, { capture: true });
 
