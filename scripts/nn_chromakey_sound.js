@@ -312,6 +312,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   let prevLiveCenter = textureLoad(prev2Tex, vec2<u32>(pos), 0).rgb;
   let prevFeedback = textureLoad(lastPredTex, vec2<u32>(pos), 0).rgb;
 
+  let lumaW = vec3<f32>(0.299, 0.587, 0.114);
   var x: array<f32, 18>;
   var idx = 0u;
   var edgeEnergy = 0.0;
@@ -331,17 +332,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       edgeEnergy += length(localContrast) + length(fbContrast) * 0.4;
       motionEnergy += length(temporalDiff);
 
-      let chan = idx % 3u;
-      var diffVal = localContrast.r + temporalDiff.r * 1.8;
-      var fbVal = fbContrast.r;
-      if (chan == 1u) {
-        diffVal = localContrast.g + temporalDiff.g * 1.8;
-        fbVal = fbContrast.g;
-      }
-      if (chan == 2u) {
-        diffVal = localContrast.b + temporalDiff.b * 1.8;
-        fbVal = fbContrast.b;
-      }
+      // Use color-neutral luminance for spatial/temporal features so no RGB channel dominates
+      let diffVal = dot(localContrast, lumaW) + dot(temporalDiff, lumaW) * 1.4;
+      let fbVal = dot(fbContrast, lumaW);
 
       x[idx] = diffVal * 4.5;
       x[idx + 9u] = fbVal * 4.5;
@@ -349,9 +342,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
   }
 
-      let clusterMask = smoothstep(0.04, 0.38, edgeEnergy);
-
-  // Sensitive enough to catch real movement (0.05 -> 0.30) without triggering on tiny noise
+  let clusterMask = smoothstep(0.04, 0.38, edgeEnergy);
   let motionMask = smoothstep(0.05, 0.30, motionEnergy);
 
   var h: array<f32, 12>;
@@ -363,7 +354,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     h[j] = tanh(sum);
   }
 
-  // Gentle gain (0.55) so moving objects get a subtle, painterly neural aura without blowing out
   let gain = mix(0.0, 0.55, motionMask);
   var outDelta: array<f32, 3>;
   for (var k = 0u; k < 3u; k = k + 1u) {
@@ -374,12 +364,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     outDelta[k] = clamp(sum * gain, -0.28, 0.28);
   }
 
-  // Only apply neural delta where motion occurs
-  let activeMask = motionMask * mix(0.6, 1.0, clusterMask);
-  let modulatedDelta = vec3<f32>(outDelta[0], outDelta[1], outDelta[2]) * activeMask;
+    let rawDelta = vec3<f32>(outDelta[0], outDelta[1], outDelta[2]);
 
-  // Keep stationary background locked to live video (1.0), while moving areas mix with feedback (0.45)
-  let liveSnap = mix(1.0, 0.45, motionMask);
+  // 1. Extract a single neutral brightness/texture modulation from the network
+  let lumaDelta = dot(rawDelta, vec3<f32>(0.299, 0.587, 0.114));
+
+  // 2. Keep only a tiny fraction (18%) of the raw color shift so edges stay natural
+  let subtleChroma = (rawDelta - vec3<f32>(lumaDelta)) * 0.18;
+
+  let activeMask = motionMask * mix(0.6, 1.0, clusterMask);
+  let modulatedDelta = (vec3<f32>(lumaDelta) + subtleChroma) * activeMask;
+
+
+  let liveSnap = mix(1.0, 0.25, motionMask);
   let anchorBase = mix(prevFeedback, currCenter, liveSnap);
 
   let targetColor = clamp(
@@ -388,15 +385,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     vec3<f32>(1.0)
   );
 
-  // Fade trails out gently (0.06) when motion stops so the effect is visible across frames,
-  // while reacting quickly (0.35) when new movement happens
-  let blendRate = mix(0.06, 0.35, motionMask);
+  // Fade stationary trails faster (0.14 instead of 0.06) so shadow ghosts don't linger
+  let blendRate = mix(0.14, 0.38, motionMask);
   let smoothFeedback = mix(prevFeedback, targetColor, blendRate);
 
   return vec4<f32>(smoothFeedback, 1.0);
-
 }
+
 `;
+
 
 
 const convTrainComputeWGSL = /* wgsl */`
@@ -1042,7 +1039,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   uniformData[4] = 19 / 255;
   uniformData[5] = 18 / 255;
   uniformData[6] = 20 / 255;
-  uniformData[7] = 0.18; // Blue key edge softness
+  uniformData[7] = 0.15; // Blue key edge softness
 
   const uniformBuffer = device.createBuffer({
     size: uniformData.byteLength,
