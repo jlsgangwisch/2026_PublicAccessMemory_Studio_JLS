@@ -582,8 +582,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 class WebGPUNeuralPredictor {
   constructor(device, options = {}) {
     this.device = device;
-    this.gridWidth = options.width ?? 160;
-    this.gridHeight = options.height ?? 90;
+    this.gridWidth = options.width ?? 320;
+    this.gridHeight = options.height ?? 180;
     this.learningRate = options.learningRate ?? 0.22; // Smoothly amplified via momentum
     this.showNeural = options.showNeural ?? true;
     this.frameCount = 0;
@@ -851,8 +851,8 @@ async function init() {
 });
 
   const neuralPredictor = new WebGPUNeuralPredictor(device, {
-    width: 160,
-    height: 90,
+    width: 320,
+    height: 180,
     learningRate: 0.16,
     showNeural: true, // 'N' = pure un-tinted neural output, 'O' = original composited streams
   });
@@ -987,19 +987,27 @@ async function init() {
         out.uv = vec2<f32>(p.x * 0.5 + 0.5, 1.0 - (p.y * 0.5 + 0.5));
         return out;
       }
+fn sampleSmooth(tex: texture_2d<f32>, samp: sampler, uv: vec2<f32>) -> vec4<f32> {
+  let texSize = vec2<f32>(textureDimensions(tex));
+  let pixel = uv * texSize + 0.5;
+  let f = fract(pixel);
+  let smoothed = f * f * (3.0 - 2.0 * f);
+  let finalUV = (floor(pixel) + smoothed - 0.5) / texSize;
+  return textureSample(tex, samp, finalUV);
+}
 
-      @fragment
-      fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-        let baseSample = textureSample(baseSceneTex, linearSampler, in.uv);
-        if (baseSample.a < 0.5) {
-          return vec4<f32>(19.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0, 1.0);
-        }
-        let predColor = textureSample(neuralPredTex, linearSampler, in.uv).rgb;
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+  let baseSample = textureSample(baseSceneTex, linearSampler, in.uv);
+  if (baseSample.a < 0.5) {
+    return vec4<f32>(19.0 / 255.0, 18.0 / 255.0, 20.0 / 255.0, 1.0);
+  }
+  let predColor = sampleSmooth(neuralPredTex, linearSampler, in.uv).rgb;
 
-        let selector = step(0.5, display.showNeural);
-        let outColor = mix(baseSample.rgb, predColor, selector);
-        return vec4<f32>(outColor, 1.0);
-      }
+  let selector = step(0.5, display.showNeural);
+  let outColor = mix(baseSample.rgb, predColor, selector);
+  return vec4<f32>(outColor, 1.0);
+}
 
     `,
   });
@@ -1066,8 +1074,8 @@ async function init() {
     return tex;
   }
 
-  const STREAM_WIDTH = 640;
-  const STREAM_HEIGHT = 360;
+  const STREAM_WIDTH = 1280;
+  const STREAM_HEIGHT = 720;
 
   let baseStreamTex = createMediaTexture(STREAM_WIDTH, STREAM_HEIGHT);
   let topStreamTex = createMediaTexture(STREAM_WIDTH, STREAM_HEIGHT);
@@ -1180,140 +1188,127 @@ async function init() {
     }
   }
   async function fetchStreamFrame(slot, camIndex) {
-    if (slot.camIndex !== camIndex) return;
+  if (slot.camIndex !== camIndex) return;
 
-    const controller = new AbortController();
-    slot.abortController = controller;
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
-    let succeeded = false;
+  const controller = new AbortController();
+  slot.abortController = controller;
 
-    try {
-      const url = `${WORKER_BASE_URL}/?cam=${camIndex}&t=${Date.now()}`;
-      const res = await fetch(url, {
-        cache: "no-store",
-        signal: controller.signal,
-      });
-
-      if (!res.ok || slot.camIndex !== camIndex) return;
-
-      const contentType = res.headers.get("content-type") || "";
-
-      // CASE 1: Live MJPEG stream (multipart/x-mixed-replace)
-      if (contentType.includes("multipart/x-mixed-replace")) {
-        clearTimeout(timeoutId); // Live stream stays open; don't abort at 12s
-        const reader = res.body.getReader();
-        let buffer = new Uint8Array(0);
-
-        while (slot.camIndex === camIndex) {
-          const { done, value } = await reader.read();
-          if (done || slot.camIndex !== camIndex) break;
-
-          // Append incoming chunk
-          const combined = new Uint8Array(buffer.length + value.length);
-          combined.set(buffer);
-          combined.set(value, buffer.length);
-          buffer = combined;
-
-          // Find JPEG Start-Of-Image (0xFF 0xD8) and End-Of-Image (0xFF 0xD9)
-          let soi = -1;
-          for (let i = 0; i < buffer.length - 1; i++) {
-            if (buffer[i] === 0xff && buffer[i + 1] === 0xd8) {
-              soi = i;
-              break;
-            }
-          }
-
-          if (soi !== -1) {
-            let eoi = -1;
-            for (let i = soi + 2; i < buffer.length - 1; i++) {
-              if (buffer[i] === 0xff && buffer[i + 1] === 0xd9) {
-                eoi = i + 2;
-                break;
-              }
-            }
-
-            if (eoi !== -1) {
-              const jpegBytes = buffer.slice(soi, eoi);
-              buffer = buffer.slice(eoi); // Keep remaining bytes for next frame
-
-              try {
-                const blob = new Blob([jpegBytes], { type: "image/jpeg" });
-                const bitmap = await createImageBitmap(blob);
-                if (slot.camIndex === camIndex) {
-                  if (slot.validImg) slot.validImg.close();
-                  slot.validImg = bitmap;
-                  slot.dirty = true;
-                  slot.failCount = 0;
-                  succeeded = true;
-                } else {
-                  bitmap.close();
-                }
-              } catch {
-                // Skip any corrupted frame inside the MJPEG stream
-              }
-            }
-          }
-
-          // Prevent unbounded memory growth if boundary has no valid JPEG
-          if (buffer.length > 2 * 1024 * 1024) {
-            buffer = new Uint8Array(0);
-          }
-        }
-
-        reader.cancel().catch(() => {});
-        return;
-      }
-
-      // CASE 2: Standard single image (image/jpeg, image/png, etc.)
-      if (!contentType.startsWith("image/")) {
-        console.warn(`Stream ${camIndex} returned non-image type:`, contentType);
-        return;
-      }
-
-      const blob = await res.blob();
-      if (blob.size < 512 || slot.camIndex !== camIndex) return;
-
-      const bitmap = await createImageBitmap(blob);
-
-      if (slot.camIndex !== camIndex) {
-        bitmap.close();
-        return;
-      }
-
-      if (slot.validImg) slot.validImg.close();
-      slot.validImg = bitmap;
-      slot.dirty = true;
-      slot.failCount = 0;
-      succeeded = true;
-    } catch (e) {
-      if (e.name !== "AbortError") {
-        console.warn(`Stream ${camIndex} frame error:`, e.message);
-      }
-    } finally {
-      clearTimeout(timeoutId);
+  // Watchdog: triggers if initial connection OR mid-stream frames stall for 5s
+  let stallTimer = null;
+  const resetWatchdog = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      console.warn(`MJPEG stream ${camIndex} timed out / stalled. Switching...`);
+      controller.abort();
       if (slot.camIndex === camIndex) {
-        if (!succeeded) {
-  slot.failCount = (slot.failCount || 0) + 1;
-  if (slot.failCount >= 3) {
-    slot.failCount = 0;
-    if (lockCam0Top && slot === topSlot) {
-      // Just retry cam 0 instead of rotating streams
-      slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), 2000);
-    } else {
-      switchStreams();
+        blacklistOrSwitch(slot, camIndex);
+      }
+    }, 5000);
+  };
+
+  resetWatchdog();
+
+  try {
+    const url = `${WORKER_BASE_URL}/?cam=${camIndex}&t=${Date.now()}`;
+    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+
+    if (!res.ok || slot.camIndex !== camIndex) return;
+
+    const contentType = res.headers.get("content-type") || "";
+
+    // Strictly enforce MJPEG streams only (skip static images)
+    if (!contentType.includes("multipart/x-mixed-replace")) {
+      console.warn(`Stream ${camIndex} is not MJPEG (${contentType}). Switching...`);
+      clearTimeout(stallTimer);
+      blacklistOrSwitch(slot, camIndex);
+      return;
     }
-    return;
+
+    await readMjpegStream(res.body.getReader(), slot, camIndex, resetWatchdog);
+  } catch (e) {
+    if (e.name !== "AbortError" && slot.camIndex === camIndex) {
+      console.warn(`Stream ${camIndex} error:`, e.message);
+      blacklistOrSwitch(slot, camIndex);
+    }
+  } finally {
+    clearTimeout(stallTimer);
   }
 }
+function findMarker(buf, byte2, start = 0) {
+  let idx = buf.indexOf(0xff, start);
+  while (idx !== -1 && idx < buf.length - 1) {
+    if (buf[idx + 1] === byte2) return idx;
+    idx = buf.indexOf(0xff, idx + 1);
+  }
+  return -1;
+}
 
-        const interval = succeeded
-          ? STREAM_POLL_INTERVALS[camIndex] || 15000
-          : 2000;
-        slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex), interval);
+async function readMjpegStream(reader, slot, camIndex, resetWatchdog) {
+  let buffer = new Uint8Array(0);
+  let isDecoding = false;
+
+  try {
+    while (slot.camIndex === camIndex) {
+      const { done, value } = await reader.read();
+      if (done || slot.camIndex !== camIndex) break;
+
+      // Append incoming chunk
+      const combined = new Uint8Array(buffer.length + value.length);
+      combined.set(buffer);
+      combined.set(value, buffer.length);
+      buffer = combined;
+
+      // Extract all complete JPEG frames in the current buffer
+      while (true) {
+        const soi = findMarker(buffer, 0xd8, 0);
+        if (soi === -1) {
+          buffer = new Uint8Array(0); // Discard garbage before SOI
+          break;
+        }
+        if (soi > 0) {
+          buffer = buffer.slice(soi);
+        }
+
+        const eoi = findMarker(buffer, 0xd9, 2);
+        if (eoi === -1) break; // Wait for rest of current frame
+
+        const frameEnd = eoi + 2;
+        const jpegBytes = buffer.slice(0, frameEnd);
+        buffer = buffer.slice(frameEnd);
+
+        // Reset timeout watchdog as soon as a complete frame arrives
+        resetWatchdog();
+
+        // Decode without blocking the network reader; drop frame if decoder is busy
+        if (!isDecoding) {
+          isDecoding = true;
+          const blob = new Blob([jpegBytes], { type: "image/jpeg" });
+          createImageBitmap(blob)
+            .then((bitmap) => {
+              if (slot.camIndex === camIndex) {
+                if (slot.validImg) slot.validImg.close();
+                slot.validImg = bitmap;
+                slot.dirty = true;
+              } else {
+                bitmap.close();
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              isDecoding = false;
+            });
+        }
+      }
+
+      // Safety cap (8 MB) in case a stream sends corrupt data without EOI
+      if (buffer.length > 8 * 1024 * 1024) {
+        buffer = new Uint8Array(0);
       }
     }
+  } finally {
+    reader.cancel().catch(() => {});
   }
-
+}
 
 
 
@@ -1483,6 +1478,7 @@ let uploadedThisFrame = false;
       topSlot.dirty = false;
       uploadedThisFrame = true;
     }
+
 
   
 

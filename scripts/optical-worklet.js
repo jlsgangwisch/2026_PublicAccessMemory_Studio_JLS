@@ -2,41 +2,28 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
 
-    // Column 1: D Dorian Mid Harmony Scale (D3 -> E5)
+        // Column 1: Dark, tight low-mid intervals (D2 -> A3)
     this.midScaleHz = [
-      146.83, // 0: D3
-      164.81, // 1: E3
-      174.61, // 2: F3
-      196.00, // 3: G3
-      220.00, // 4: A3
-      246.94, // 5: B3
-      261.63, // 6: C4
-      293.66, // 7: D4
-      329.63, // 8: E4
-      349.23, // 9: F4
-      392.00, // 10: G4
-      440.00, // 11: A4
-      493.88, // 12: B4
-      523.25, // 13: C5
-      587.33, // 14: D5
-      659.25  // 15: E5
+      73.42,  // D2
+      77.78,  // Eb2 (gritty minor 2nd rub)
+      110.00, // A2 (fifth)
+      146.83, // D3
+      155.56, // Eb3
+      164.81, // E3
+      220.00  // A3
     ];
 
-    // Column 2: D Dorian Upper Shimmer Scale (D4 -> A5 - kept warm, not piercing)
+    // Column 2: Moody, lower-register harmonic shimmer (D3 -> E4)
     this.highScaleHz = [
+      146.83, // D3
+      164.81, // E3
+      174.61, // F3
+      220.00, // A3
+      233.08, // Bb3 (darker Phrygian/Aeolian tension)
       293.66, // D4
-      329.63, // E4
-      349.23, // F4
-      392.00, // G4
-      440.00, // A4
-      493.88, // B4
-      523.25, // C5
-      587.33, // D5
-      659.25, // E5
-      698.46, // F5
-      783.99, // G5
-      880.00  // A5
+      329.63  // E4
     ];
+
 
     // 7 dual-oscillator voices:
     // 0, 1, 2 = Column 0 Grungy Sub & Bass Drone (D1, D2, A2)
@@ -49,7 +36,8 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
     this.lfoRates = new Float32Array([0.08, 0.13, 0.17, 0.21, 0.24, 0.27, 0.31]);
 
     // Heavy detune on drone (0..2) for thick analog grunge; subtle chorus on harmony (3..6)
-    this.detuneHz = new Float32Array([0.45, -0.75, 1.10, 0.45, -0.55, 0.65, -0.85]);
+    //this.detuneHz = new Float32Array([0.45, -0.75, 1.10, 0.45, -0.55, 0.65, -0.85]);
+    this.detuneHz = new Float32Array([0.65, -1.15, 1.60, 1.25, -1.45, 1.85, -2.10]);
 
     this.currentFreqs = new Float32Array([
       36.71, 73.42, 110.00,       // Deep D1 + D2 + A2 drone
@@ -150,7 +138,7 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
         }
 
         // Require substantial change (0.09) to ignore background neural flicker
-        if (maxDiff > 0.09) {
+        if (maxDiff > 0.035) {
           const heightNorm = 1.0 - activeY / Math.max(1, colLen - 1);
           const pitchControl = heightNorm * 0.55 + activeLuma * 0.45;
 
@@ -175,7 +163,7 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
             this.targetGains[6] = cfg.maxGain * velocity;
           }
 
-          this.holdFrames[cfg.col] = 5;
+          this.holdFrames[cfg.col] = 24;
           this.cooldownFrames[cfg.col] = cfg.minCooldown;
         }
       }
@@ -200,7 +188,9 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
       for (let v = 0; v < this.numVoices; v++) {
         const isHarmony = v >= 3;
 
-        this.currentFreqs[v] += (this.targetFreqs[v] - this.currentFreqs[v]) * 0.08;
+        //this.currentFreqs[v] += (this.targetFreqs[v] - this.currentFreqs[v]) * 0.08;
+        this.currentFreqs[v] += (this.targetFreqs[v] - this.currentFreqs[v]) * 0.004;
+
 
         const attack = isHarmony ? 0.008 : 0.0015;
         const release = isHarmony ? 0.00025 : 0.0004;
@@ -237,9 +227,13 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
             voiceB = Math.tanh(rawB * 2.1);
           } else {
             // WARM, CLEAN HARMONY CHORDS & MELODY
-            const overtoneMix = 0.24;
-            voiceA = Math.sin(pA) * (1.0 - overtoneMix) + Math.sin(pA * 2.0) * overtoneMix;
-            voiceB = Math.sin(pB) * (1.0 - overtoneMix) + Math.sin(pB * 3.0) * (overtoneMix * 0.45);
+            //const overtoneMix = 0.24;
+            //voiceA = Math.sin(pA) * (1.0 - overtoneMix) + Math.sin(pA * 2.0) * overtoneMix;
+            //voiceB = Math.sin(pB) * (1.0 - overtoneMix) + Math.sin(pB * 3.0) * (overtoneMix * 0.45);
+            const rawA = Math.sin(pA) * 0.65 + Math.sin(pA * 2.0) * 0.35 + Math.sin(pA * 3.0) * 0.25;
+        const rawB = Math.sin(pB) * 0.65 + Math.sin(pB * 1.5) * 0.30 + Math.sin(pB * 3.0) * 0.25;
+        voiceA = Math.tanh(rawA * 1.8);
+        voiceB = Math.tanh(rawB * 1.8);
           }
 
           const pan = voicePan[v] + Math.sin(this.lfoPhases[v] * 0.6) * 0.15;
@@ -251,7 +245,8 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
         }
 
         const freq = this.currentFreqs[v];
-        const drift = isHarmony ? 1.0 : 1.0 + Math.sin(this.lfoPhases[v]) * 0.0045;
+        //const drift = isHarmony ? 1.0 : 1.0 + Math.sin(this.lfoPhases[v]) * 0.0045;
+            const drift = 1.0 + Math.sin(this.lfoPhases[v]) * (isHarmony ? 0.006 : 0.005);
 
         this.phasesA[v] += twoPi * (freq * drift) * invSampleRate;
         if (this.phasesA[v] >= twoPi) this.phasesA[v] -= twoPi;
@@ -263,9 +258,9 @@ class OpticalSoundtrackProcessor extends AudioWorkletProcessor {
         if (this.lfoPhases[v] >= twoPi) this.lfoPhases[v] -= twoPi;
       }
 
-      left[i] = Math.tanh(sumL * 1.25);
+      left[i] = Math.tanh(sumL * 1.65);
       if (right) {
-        right[i] = Math.tanh(sumR * 1.25);
+        right[i] = Math.tanh(sumR * 1.65);
       }
     }
 
