@@ -1189,7 +1189,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   // ==========================================================================
 
   const WORKER_BASE_URL = "https://stream0.jgang1.workers.dev";
-  const TOTAL_STREAMS = 7;
+  const TOTAL_STREAMS = 13;
 
   const STREAM_POLL_INTERVALS = {
     0: 15000,
@@ -1199,6 +1199,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     4: 15000,
     5: 15000,
     6: 15000,
+    7: 15000,
+    8: 15000,
+    9: 15000,
+    10: 15000,
+    11: 15000,
+    12: 15000,
   };
 
   const cropCanvas = document.createElement("canvas");
@@ -1422,7 +1428,7 @@ function switchStreams(forcedBase = null, forcedTop = null) {
   soundtrack.randomizeColumns();
 
   clearTimeout(switchTimer);
-  switchTimer = setTimeout(() => switchStreams(), getRandomIntervalMs(3, 15));
+  switchTimer = setTimeout(() => switchStreams(), getRandomIntervalMs(3, 15), neuralPredictor.reset());
 }
 
 
