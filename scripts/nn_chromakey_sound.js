@@ -1169,6 +1169,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       validImg: null,
       dirty: false,
       camIndex: -1,
+      gen: 0,
+      retries: 0,
       pollTimer: null,
       abortController: null,
     };
@@ -1187,53 +1189,56 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       slot.abortController = null;
     }
   }
-  async function fetchStreamFrame(slot, camIndex) {
-  if (slot.camIndex !== camIndex) return;
-
-  const controller = new AbortController();
-  slot.abortController = controller;
-
-  // Watchdog: triggers if initial connection OR mid-stream frames stall for 5s
-  let stallTimer = null;
-  const resetWatchdog = () => {
-    clearTimeout(stallTimer);
-    stallTimer = setTimeout(() => {
-      console.warn(`MJPEG stream ${camIndex} timed out / stalled. Switching...`);
-      controller.abort();
-      if (slot.camIndex === camIndex) {
-        blacklistOrSwitch(slot, camIndex);
-      }
-    }, 5000);
-  };
-
-  resetWatchdog();
-
-  try {
-    const url = `${WORKER_BASE_URL}/?cam=${camIndex}&t=${Date.now()}`;
-    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
-
-    if (!res.ok || slot.camIndex !== camIndex) return;
-
-    const contentType = res.headers.get("content-type") || "";
-
-    // Strictly enforce MJPEG streams only (skip static images)
-    if (!contentType.includes("multipart/x-mixed-replace")) {
-      console.warn(`Stream ${camIndex} is not MJPEG (${contentType}). Switching...`);
-      clearTimeout(stallTimer);
-      blacklistOrSwitch(slot, camIndex);
-      return;
-    }
-
-    await readMjpegStream(res.body.getReader(), slot, camIndex, resetWatchdog);
-  } catch (e) {
-    if (e.name !== "AbortError" && slot.camIndex === camIndex) {
-      console.warn(`Stream ${camIndex} error:`, e.message);
-      blacklistOrSwitch(slot, camIndex);
-    }
-  } finally {
-    clearTimeout(stallTimer);
+  // Reconnect to the same camera with a short, capped backoff. No cameras are ever skipped.
+  function recoverSlot(slot, camIndex, gen) {
+    if (slot.gen !== gen) return;
+    slot.retries++;
+    const delay = Math.min(300 * slot.retries, 2000);
+    slot.pollTimer = setTimeout(() => fetchStreamFrame(slot, camIndex, gen), delay);
   }
-}
+
+  async function fetchStreamFrame(slot, camIndex, gen) {
+    const isCurrent = () => slot.gen === gen;
+    if (!isCurrent()) return;
+
+    const controller = new AbortController();
+    slot.abortController = controller;
+
+    let stalled = false;
+    let stallTimer = null;
+    const resetWatchdog = () => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        controller.abort();
+      }, 5000);
+    };
+    resetWatchdog();
+
+    let needsRecovery = false;
+    try {
+      const url = `${WORKER_BASE_URL}/?cam=${camIndex}&t=${Date.now()}`;
+      const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+      if (!isCurrent()) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+      const ct = res.headers.get("content-type") || "";
+      if (!ct.includes("multipart/x-mixed-replace")) throw new Error(`not MJPEG (${ct})`);
+
+      await readMjpegStream(res.body.getReader(), slot, gen, resetWatchdog);
+      needsRecovery = true; // stream ended on its own, so reconnect
+    } catch (e) {
+      if (!isCurrent()) return;
+      if (e.name !== "AbortError" || stalled) {
+        console.warn(`Stream ${camIndex}:`, stalled ? "stalled" : e.message);
+        needsRecovery = true;
+      }
+    } finally {
+      clearTimeout(stallTimer);
+    }
+    if (needsRecovery && isCurrent()) recoverSlot(slot, camIndex, gen);
+  }
+
 function findMarker(buf, byte2, start = 0) {
   let idx = buf.indexOf(0xff, start);
   while (idx !== -1 && idx < buf.length - 1) {
@@ -1243,79 +1248,80 @@ function findMarker(buf, byte2, start = 0) {
   return -1;
 }
 
-async function readMjpegStream(reader, slot, camIndex, resetWatchdog) {
+async function readMjpegStream(reader, slot, gen, resetWatchdog) {
   let buffer = new Uint8Array(0);
   let isDecoding = false;
+  let pending = null;
+
+  // Newest frame wins: if the decoder is busy, hold the latest instead of dropping it
+  const decode = (jpegBytes) => {
+    if (isDecoding) {
+      pending = jpegBytes;
+      return;
+    }
+    isDecoding = true;
+    createImageBitmap(new Blob([jpegBytes], { type: "image/jpeg" }))
+      .then((bitmap) => {
+        if (slot.gen === gen) {
+          if (slot.validImg) slot.validImg.close();
+          slot.validImg = bitmap;
+          slot.dirty = true;
+          slot.retries = 0;
+        } else {
+          bitmap.close();
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        isDecoding = false;
+        if (pending) {
+          const next = pending;
+          pending = null;
+          decode(next);
+        }
+      });
+  };
 
   try {
-    while (slot.camIndex === camIndex) {
+    while (slot.gen === gen) {
       const { done, value } = await reader.read();
-      if (done || slot.camIndex !== camIndex) break;
+      if (done || slot.gen !== gen) break;
 
-      // Append incoming chunk
       const combined = new Uint8Array(buffer.length + value.length);
       combined.set(buffer);
       combined.set(value, buffer.length);
       buffer = combined;
 
-      // Extract all complete JPEG frames in the current buffer
       while (true) {
         const soi = findMarker(buffer, 0xd8, 0);
         if (soi === -1) {
-          buffer = new Uint8Array(0); // Discard garbage before SOI
+          buffer = new Uint8Array(0);
           break;
         }
-        if (soi > 0) {
-          buffer = buffer.slice(soi);
-        }
+        if (soi > 0) buffer = buffer.slice(soi);
 
         const eoi = findMarker(buffer, 0xd9, 2);
-        if (eoi === -1) break; // Wait for rest of current frame
+        if (eoi === -1) break;
 
-        const frameEnd = eoi + 2;
-        const jpegBytes = buffer.slice(0, frameEnd);
-        buffer = buffer.slice(frameEnd);
-
-        // Reset timeout watchdog as soon as a complete frame arrives
+        const jpegBytes = buffer.slice(0, eoi + 2);
+        buffer = buffer.slice(eoi + 2);
         resetWatchdog();
-
-        // Decode without blocking the network reader; drop frame if decoder is busy
-        if (!isDecoding) {
-          isDecoding = true;
-          const blob = new Blob([jpegBytes], { type: "image/jpeg" });
-          createImageBitmap(blob)
-            .then((bitmap) => {
-              if (slot.camIndex === camIndex) {
-                if (slot.validImg) slot.validImg.close();
-                slot.validImg = bitmap;
-                slot.dirty = true;
-              } else {
-                bitmap.close();
-              }
-            })
-            .catch(() => {})
-            .finally(() => {
-              isDecoding = false;
-            });
-        }
+        decode(jpegBytes);
       }
 
-      // Safety cap (8 MB) in case a stream sends corrupt data without EOI
-      if (buffer.length > 8 * 1024 * 1024) {
-        buffer = new Uint8Array(0);
-      }
+      if (buffer.length > 8 * 1024 * 1024) buffer = new Uint8Array(0);
     }
   } finally {
     reader.cancel().catch(() => {});
   }
 }
 
-
-
   function setSlotStream(slot, camIndex) {
     stopSlotPolling(slot);
     slot.camIndex = camIndex;
-    fetchStreamFrame(slot, camIndex);
+    slot.gen++;
+    slot.retries = 0;
+    fetchStreamFrame(slot, camIndex, slot.gen);
   }
 let lockCam0Top = false;
 
@@ -1465,6 +1471,15 @@ function switchStreams(forcedBase = null, forcedTop = null) {
 
 
   function render() {
+    try {
+      renderFrame();
+    } catch (e) {
+      console.error("Render error:", e);
+      requestAnimationFrame(render);
+    }
+  }
+
+  function renderFrame() {
 
     // Inside render()n
 let uploadedThisFrame = false;
@@ -1473,7 +1488,8 @@ let uploadedThisFrame = false;
       uploadStreamBitmap(baseSlot.validImg, baseStreamTex);
       baseSlot.dirty = false;
       uploadedThisFrame = true;
-    } else if (topSlot.dirty && topSlot.validImg) {
+    }
+    if (topSlot.dirty && topSlot.validImg) {
       uploadStreamBitmap(topSlot.validImg, topStreamTex);
       topSlot.dirty = false;
       uploadedThisFrame = true;
@@ -1542,9 +1558,10 @@ let uploadedThisFrame = false;
 
     // Wait for the GPU to finish current work before requesting the next frame
     // This prevents command-queue pileups that freeze clicks & console logs
-    device.queue.onSubmittedWorkDone().then(() => {
-      requestAnimationFrame(render);
-    });
+    device.queue.onSubmittedWorkDone().then(
+      () => requestAnimationFrame(render),
+      () => requestAnimationFrame(render)
+    );
   }
 requestAnimationFrame(render);
 
