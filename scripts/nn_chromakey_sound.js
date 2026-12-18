@@ -79,7 +79,7 @@ class WebGPUOpticalSoundtrack {
 
   async start() {
     if (!this.audioCtx) {
-      this.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      this.audioCtx = window.sharedAudioCtx || new (window.AudioContext || window.webkitAudioContext)();
     }
 
     if (this.audioCtx.state !== "running") {
@@ -1068,7 +1068,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     enabled: true,
     zoom: 1.00001,
     angle: 0.000,
-    amount: 0.35,
+    amount: 0.65,
   };
 
   // Uniform layout (48 bytes / 12 floats):
@@ -1509,12 +1509,14 @@ function switchStreams(forcedBase = null, forcedTop = null) {
 
     // Clicking or pressing Space/Enter switches camera streams
     switchStreams();
+    soundtrack.start();
   };
 
   document.addEventListener("click", handleUserInteraction, { capture: true });
   document.addEventListener("keydown", handleUserInteraction, { capture: true });
 
   switchStreams();
+  soundtrack.start();
 
   // ==========================================================================
   // 5. Main Render, Neural Prediction & Audio Extraction Loop
