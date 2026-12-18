@@ -584,8 +584,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 class WebGPUNeuralPredictor {
   constructor(device, options = {}) {
     this.device = device;
-    this.gridWidth = options.width ?? 320;
-    this.gridHeight = options.height ?? 180;
+    this.gridWidth = options.width ?? 640;
+    this.gridHeight = options.height ?? 360;
     this.learningRate = options.learningRate ?? 0.22; // Smoothly amplified via momentum
     this.showNeural = options.showNeural ?? true;
     this.frameCount = 0;
@@ -855,8 +855,8 @@ async function init() {
 });
 
   const neuralPredictor = new WebGPUNeuralPredictor(device, {
-    width: 320,
-    height: 180,
+    width: 640,
+    height: 360,
     learningRate: 0.16,
     showNeural: true, // 'N' = pure un-tinted neural output, 'O' = original composited streams
   });
@@ -928,7 +928,7 @@ async function init() {
           centered.x * c - centered.y * s,
           centered.x * s + centered.y * c
         );
-        return rotated * zoom + 0.5;
+        return rotated * zoom + 0.5+ vec2<f32>(0.0, 0.001);
       }
 
       @fragment
